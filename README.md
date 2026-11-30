@@ -84,6 +84,22 @@ recorded intent.
 | medium (30–59) | 5% → 25% → 50% → 100% (40 min) |
 | high (60+) | 1% → ⏸ 5% → 25% → ⏸ 50% → 100% (2 h, manual gates) |
 
+### 📝 PR descriptions that explain themselves
+
+```bash
+keel pr | pbcopy        # or paste into your PR tool
+```
+
+`keel pr` writes the description for you: the intent and original prompt, every step's prompt, a
+file table, radar findings, which tests matter and the rollout plan. Reviewers see *why*, not just
+the diff.
+
+### 🛑 Stop conflicting pushes
+
+```bash
+keel init --pre-push    # pushes that conflict with in-flight work are blocked (override: --no-verify)
+```
+
 ### 🧭 Why is this code here?
 
 <img src="docs/why.gif" alt="keel commit records the prompt; keel why shows intent, prompt and agent for a line" width="820">
@@ -104,6 +120,21 @@ Nothing proprietary: it's all plain git objects.
 keel ui                 # http://127.0.0.1:7878
 ```
 
+## GitHub Action
+
+```yaml
+# .github/workflows/ci.yml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }      # keel needs history to diff against the base
+      - uses: actions/setup-go@v5     # plus whatever your tests need
+      - uses: venkymullapudi/keel@main
+        with: { command: test }       # test | radar | pr (pr writes to the job summary)
+```
+
 ## For agents
 
 Agents don't need anything special — tell them to run:
@@ -114,7 +145,7 @@ keel radar --strict     # before editing shared files
 KEEL_PROMPT="<step prompt>" git commit -am "<msg>"
 ```
 
-`--json` works on `status`, `radar`, `test`, `ship`, `why`, `log`, `intents` and `advise`.
+`keel pr` gives reviewers the agent's prompts. `--json` works on `status`, `radar`, `test`, `ship`, `why`, `log`, `intents` and `advise`.
 
 ## Configuration
 
@@ -155,6 +186,7 @@ commit    commit, linking the change to its intent and prompt
 radar     who else is touching the files you're touching
 test      run only the tests your change can affect
 ship      score risk and run a staggered rollout
+pr        write a PR description: intent, prompts, radar, tests, risk
 advise    architecture and cost suggestions from history
 why       show the intent and prompt behind code
 log       history with intents and prompts

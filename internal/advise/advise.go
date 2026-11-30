@@ -250,7 +250,7 @@ func ciAdvice(repo *gitx.Repo, files []string) []Advice {
 		runsTests := regexp.MustCompile(`(?m)(go test|npm (run )?test|npx (jest|vitest)|pytest|rspec|cargo test)`).MatchString(s)
 		if runsTests && !strings.Contains(s, "keel test") && !strings.Contains(s, "paths:") {
 			out = append(out, Advice{CI, "Run only affected tests in CI",
-				"This workflow runs the full suite on every push. `keel test --ci` selects the tests a change can affect (exact for Go via the import graph), usually a fraction of the suite.", f, 50})
+				"This workflow runs the full suite on every push. `uses: venkymullapudi/keel@main` (or `keel test --ci`) runs only the tests a change can affect, usually a fraction of the suite.", f, 50})
 		}
 		usesSetup := regexp.MustCompile(`actions/setup-(node|python|go|java)`).MatchString(s)
 		if usesSetup && !strings.Contains(s, "cache") {

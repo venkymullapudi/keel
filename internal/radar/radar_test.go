@@ -99,3 +99,27 @@ func TestMergedBranchesIgnored(t *testing.T) {
 		t.Fatalf("merged branch should be ignored: %+v", rep)
 	}
 }
+
+func TestStaleBranchesIgnored(t *testing.T) {
+	tr, s := setup(t)
+	tr.Write("shared.txt", testutil.Replace(testutil.Lines(40), 10, "me"))
+	old := radar.MaxAge
+	radar.MaxAge = -time.Hour // everything counts as stale
+	defer func() { radar.MaxAge = old }()
+	rep, _ := radar.Scan(s.Repo, s, "main")
+	if len(rep.Collisions) != 0 {
+		t.Fatalf("stale branch should be skipped: %+v", rep.Collisions)
+	}
+}
+
+func TestLocalBehindRemoteDeduped(t *testing.T) {
+	tr, s := setup(t)
+	// origin/alice/feature is ahead of the local alice/feature
+	tr.Git("update-ref", "refs/remotes/origin/alice/feature", "alice/feature")
+	tr.Git("update-ref", "refs/heads/alice/feature", "alice/feature~1")
+	tr.Write("shared.txt", testutil.Replace(testutil.Lines(40), 10, "me"))
+	rep, _ := radar.Scan(s.Repo, s, "main")
+	if len(rep.Streams) != 1 || rep.Streams[0].Ref != "origin/alice/feature" {
+		t.Fatalf("streams = %+v", rep.Streams)
+	}
+}

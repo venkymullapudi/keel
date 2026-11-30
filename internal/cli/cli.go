@@ -58,6 +58,7 @@ func commands() []command {
 		{"radar", "", "who else is touching the files you're touching", (*App).cmdRadar},
 		{"test", "", "run only the tests your change can affect", (*App).cmdTest},
 		{"ship", "", "score risk and run a staggered rollout", (*App).cmdShip},
+		{"pr", "", "write a PR description: intent, prompts, radar, tests, risk", (*App).cmdPR},
 		{"advise", "", "architecture and cost suggestions from history", (*App).cmdAdvise},
 		{"why", "<file[:line]|sha>", "show the intent and prompt behind code", (*App).cmdWhy},
 		{"log", "", "history with intents and prompts", (*App).cmdLog},
@@ -146,6 +147,7 @@ const hookMarker = "# keel-hook"
 func (a *App) cmdInit(args []string) error {
 	fs := a.flags("init")
 	noHooks := fs.Bool("no-hooks", false, "don't install git hooks")
+	prePush := fs.Bool("pre-push", false, "also block pushes that conflict with in-flight work (keel radar --strict)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -179,13 +181,21 @@ func (a *App) cmdInit(args []string) error {
 		if err := os.MkdirAll(hooksDir, 0o755); err != nil {
 			return err
 		}
-		for _, h := range []string{"prepare-commit-msg", "post-commit"} {
+		hooks := []string{"prepare-commit-msg", "post-commit"}
+		if *prePush {
+			hooks = append(hooks, "pre-push")
+		}
+		for _, h := range hooks {
 			p := filepath.Join(hooksDir, h)
 			if b, err := os.ReadFile(p); err == nil && !strings.Contains(string(b), hookMarker) {
 				fmt.Fprintf(a.Out, "%s %s exists; add `%s hook %s \"$@\"` to it yourself\n", t.Yellow(t.Warn), h, self, h)
 				continue
 			}
 			body := fmt.Sprintf("#!/bin/sh\n%s\n%q hook %s \"$@\" || true\n", hookMarker, self, h)
+			if h == "pre-push" {
+				// unlike the others, this one is allowed to stop the push
+				body = fmt.Sprintf("#!/bin/sh\n%s\n%q radar --strict || { echo 'keel: conflicts with in-flight work (see above); push with --no-verify to override' >&2; exit 1; }\n", hookMarker, self)
+			}
 			if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
 				return err
 			}
@@ -1052,9 +1062,4 @@ func (a *App) cmdUI(args []string) error {
 	return ui.Serve(*addr, w)
 }
 
-func plural(n int, word string) string {
-	if n == 1 {
-		return "1 " + word
-	}
-	return strconv.Itoa(n) + " " + word + "s"
-}
+func plural(n int, word string) string { return t.Plural(n, word) }

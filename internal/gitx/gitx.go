@@ -136,21 +136,23 @@ type Ref struct {
 	SHA    string
 	Author string
 	Date   string
+	Unix   int64 // committer time
 }
 
 // Branches lists local and remote-tracking branches.
 func (r *Repo) Branches() ([]Ref, error) {
-	out, err := r.Run("for-each-ref", "--format=%(refname:short)\t%(objectname)\t%(authorname)\t%(committerdate:relative)", "refs/heads", "refs/remotes")
+	out, err := r.Run("for-each-ref", "--sort=-committerdate", "--format=%(refname:short)\t%(objectname)\t%(authorname)\t%(committerdate:relative)\t%(committerdate:unix)", "refs/heads", "refs/remotes")
 	if err != nil {
 		return nil, err
 	}
 	var refs []Ref
 	for _, l := range Lines(out) {
-		p := strings.SplitN(l, "\t", 4)
-		if len(p) < 4 || strings.HasSuffix(p[0], "/HEAD") || p[0] == "origin" {
+		p := strings.SplitN(l, "\t", 5)
+		if len(p) < 5 || strings.HasSuffix(p[0], "/HEAD") || p[0] == "origin" {
 			continue
 		}
-		refs = append(refs, Ref{Name: p[0], SHA: p[1], Author: p[2], Date: p[3]})
+		unix, _ := strconv.ParseInt(p[4], 10, 64)
+		refs = append(refs, Ref{Name: p[0], SHA: p[1], Author: p[2], Date: p[3], Unix: unix})
 	}
 	return refs, nil
 }
@@ -177,7 +179,7 @@ var hunkRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@`)
 // Diff returns per-file changes between base and target. An empty target means
 // the working tree (including staged changes) and untracked files.
 func (r *Repo) Diff(base, target string) ([]FileChange, error) {
-	args := []string{"diff", "--no-color", "--no-ext-diff", "-U0", "--no-renames", base}
+	args := []string{"-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "-U0", "--no-renames", base}
 	if target != "" {
 		args = append(args, target)
 	}
@@ -187,11 +189,12 @@ func (r *Repo) Diff(base, target string) ([]FileChange, error) {
 	}
 	files := map[string]*FileChange{}
 	var cur *FileChange
+	header := false // between "diff --git" and the first hunk
 	for _, l := range strings.Split(out, "\n") {
 		switch {
 		case strings.HasPrefix(l, "diff --git "):
-			cur = nil
-		case strings.HasPrefix(l, "--- "), strings.HasPrefix(l, "+++ "):
+			cur, header = nil, true
+		case header && (strings.HasPrefix(l, "--- ") || strings.HasPrefix(l, "+++ ")):
 			p := strings.TrimSpace(l[4:])
 			if p == "/dev/null" {
 				continue
@@ -202,6 +205,7 @@ func (r *Repo) Diff(base, target string) ([]FileChange, error) {
 			}
 			cur = files[p]
 		case strings.HasPrefix(l, "@@") && cur != nil:
+			header = false
 			m := hunkRe.FindStringSubmatch(l)
 			if m == nil {
 				continue

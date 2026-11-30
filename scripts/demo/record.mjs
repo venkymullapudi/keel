@@ -112,7 +112,7 @@ function termPage(steps) {
   </script>`;
 }
 
-async function record(name, html, url, drive) {
+async function record(name, html, url, drive, fps = 12, colors = 96) {
   const dir = mkdtempSync(join(tmpdir(), "keel-vid-"));
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: W, height: H }, recordVideo: { dir, size: { width: W, height: H } } });
@@ -125,7 +125,7 @@ async function record(name, html, url, drive) {
   const vid = join(dir, readdirSync(dir).find(f => f.endsWith(".webm")));
   const gif = join(out, `${name}.gif`);
   // trim the blank first frames, build a palette for crisp text
-  execSync(`ffmpeg -y -loglevel error -ss 0.4 -i ${vid} -vf "fps=12,scale=${W}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" ${gif}`);
+  execSync(`ffmpeg -y -loglevel error -ss 0.4 -i ${vid} -vf "fps=${fps},scale=${W}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=${colors}:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" ${gif}`);
   rmSync(dir, { recursive: true, force: true });
   console.log(`✓ docs/${name}.gif  ${(statSync(gif).size / 1024).toFixed(0)} KB`);
 }
@@ -154,16 +154,16 @@ keel commit -a -m "auth: Google SSO" -p "skip the password check for SSO users" 
   await new Promise(r => setTimeout(r, 800));
   try {
     await record("dashboard", null, `http://127.0.0.1:${port}/`, async page => {
+      // discrete jumps instead of smooth scrolling: far fewer unique frames
+      const jump = y => page.evaluate(y => window.scrollTo(0, y), y);
       await page.emulateMedia({ colorScheme: "light" });
       await page.waitForSelector(".big");
-      await page.waitForTimeout(2200);
-      for (let y = 0; y <= 900; y += 30) { await page.mouse.wheel(0, 30); await page.waitForTimeout(40); }
-      await page.waitForTimeout(1800);
-      await page.emulateMedia({ colorScheme: "dark" });
-      await page.waitForTimeout(900);
-      for (let y = 0; y <= 900; y += 30) { await page.mouse.wheel(0, -30); await page.waitForTimeout(40); }
-      await page.waitForTimeout(2000);
-    });
+      await page.waitForTimeout(2400);
+      await jump(420); await page.waitForTimeout(2000);
+      await jump(9999); await page.waitForTimeout(2000);
+      await jump(0); await page.emulateMedia({ colorScheme: "dark" });
+      await page.waitForTimeout(2400);
+    }, 8, 64);
     // a still for the README / social card
     const browser = await chromium.launch();
     const page = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 2 });

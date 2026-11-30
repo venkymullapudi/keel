@@ -16,6 +16,7 @@ import (
 	"github.com/venkymullapudi/keel/internal/gitx"
 	"github.com/venkymullapudi/keel/internal/impact"
 	"github.com/venkymullapudi/keel/internal/intent"
+	"github.com/venkymullapudi/keel/internal/term"
 )
 
 // Factor is one contribution to the risk score.
@@ -112,10 +113,10 @@ func Score(in Input) Risk {
 	}
 	// size: log-scaled so 10 lines ≈ 6pts, 100 ≈ 12, 1000 ≈ 18, capped at 25
 	if lines > 0 {
-		add("size", min(25, int(math.Round(6*math.Log10(float64(lines)+1)))), fmt.Sprintf("%d lines changed", lines))
+		add("size", min(25, int(math.Round(6*math.Log10(float64(lines)+1)))), term.Plural(lines, "line")+" changed")
 	}
 	if src > 3 {
-		add("spread", min(15, (src-3)*2), fmt.Sprintf("%d source files touched", src))
+		add("spread", min(15, (src-3)*2), term.Plural(src, "source file")+" touched")
 	}
 	if len(crit) > 0 {
 		add("critical paths", min(30, 12+6*(len(crit)-1)), strings.Join(first(crit, 3), ", "))
@@ -127,9 +128,9 @@ func Score(in Input) Risk {
 		add("no tests", 12, "source changed without touching any test")
 	}
 	if in.Conflicts > 0 {
-		add("conflicts", 15, fmt.Sprintf("%d file(s) conflict with in-flight work", in.Conflicts))
+		add("conflicts", 15, term.Plural(in.Conflicts, "file")+" conflict with in-flight work")
 	} else if in.Collisions > 0 {
-		add("overlap", 6, fmt.Sprintf("%d file(s) overlap with in-flight work", in.Collisions))
+		add("overlap", 6, term.Plural(in.Collisions, "file")+" overlap with in-flight work")
 	}
 	if in.Intent == nil && src > 0 {
 		add("no intent", 5, "change has no recorded intent/prompt")

@@ -5,6 +5,7 @@ package radar
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/venkymullapudi/keel/internal/gitx"
 	"github.com/venkymullapudi/keel/internal/intent"
@@ -69,6 +70,9 @@ func (r *Report) Worst() Level {
 	return w
 }
 
+// MaxAge skips branches with no commits for this long (abandoned work).
+var MaxAge = 45 * 24 * time.Hour
+
 // Scan compares your work (HEAD + working tree) against every other branch.
 func Scan(repo *gitx.Repo, store *intent.Store, base string) (*Report, error) {
 	if base == "" {
@@ -104,9 +108,23 @@ func Scan(repo *gitx.Repo, store *intent.Store, base string) (*Report, error) {
 	baseSHA, _ := repo.Run("rev-parse", base)
 	seen := map[string]bool{head: true, baseSHA: true}
 	cur := rep.Branch
+	tips := map[string]string{}
+	for _, ref := range refs {
+		tips[ref.Name] = ref.SHA
+	}
+	cutoff := time.Now().Add(-MaxAge).Unix()
 	for _, ref := range refs {
 		if ref.Name == cur || ref.Name == "origin/"+cur || ref.Name == base || seen[ref.SHA] {
 			continue
+		}
+		if ref.Unix > 0 && ref.Unix < cutoff {
+			continue
+		}
+		// a local branch that its remote copy already contains adds nothing
+		if remote, ok := tips["origin/"+ref.Name]; ok && remote != ref.SHA {
+			if _, err := repo.Run("merge-base", "--is-ancestor", ref.SHA, remote); err == nil {
+				continue
+			}
 		}
 		seen[ref.SHA] = true
 		// already merged into us: nothing in flight

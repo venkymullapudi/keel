@@ -93,3 +93,11 @@ func Bar(score, width int) string {
 	}
 	return s + rest
 }
+
+// Plural formats a count with a naively pluralised noun: "1 file", "2 files".
+func Plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}

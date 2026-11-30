@@ -104,6 +104,12 @@ func TestEndToEnd(t *testing.T) {
 	if !strings.Contains(out, "Rate limit login") || !strings.Contains(out, "Add SSO") {
 		t.Fatalf("intents:\n%s", out)
 	}
+	out = must(t, tr.Dir, "pr")
+	for _, want := range []string{"## Add SSO", "> support SSO in Login", "use the google provider", "conflict", "auth/auth.go", "### Rollout"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pr missing %q:\n%s", want, out)
+		}
+	}
 	out = must(t, tr.Dir, "status")
 	for _, want := range []string{"Intent", "Radar", "Tests", "Ship", "risk"} {
 		if !strings.Contains(out, want) {
@@ -152,5 +158,20 @@ func TestUnknownCommand(t *testing.T) {
 	out := must(t, t.TempDir(), "help")
 	if !strings.Contains(out, "intent control") {
 		t.Fatal(out)
+	}
+}
+
+func TestPrePushHookBlocksConflicts(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	tr := testutil.New(t)
+	tr.Write("f.txt", testutil.Lines(10))
+	tr.Commit("init")
+	must(t, tr.Dir, "init", "--pre-push")
+	hook, err := os.ReadFile(tr.Dir + "/.git/hooks/pre-push")
+	if err != nil || !strings.Contains(string(hook), "radar --strict") {
+		t.Fatalf("pre-push hook not installed: %s %v", hook, err)
+	}
+	if _, err := os.Stat(tr.Dir + "/.git/hooks/post-commit"); err != nil {
+		t.Fatal("post-commit hook missing")
 	}
 }

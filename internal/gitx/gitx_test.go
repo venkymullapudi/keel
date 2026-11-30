@@ -75,3 +75,30 @@ func TestMergeConflicts(t *testing.T) {
 		t.Fatalf("want f.txt conflict, got %v", cs)
 	}
 }
+
+func TestDiffContentThatLooksLikeHeaders(t *testing.T) {
+	tr := testutil.New(t)
+	tr.Write("q.sql", "select 1;\n-- comment\n++ weird\nselect 2;\n")
+	tr.Commit("init")
+	tr.Write("q.sql", "select 1;\nselect 2;\n")
+	r, _ := gitx.Open(tr.Dir)
+	fs, err := r.Diff("HEAD", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fs) != 1 || fs[0].Path != "q.sql" || fs[0].Deleted != 2 {
+		t.Fatalf("removed lines starting with -- confused the parser: %+v", fs)
+	}
+}
+
+func TestDiffUnicodePath(t *testing.T) {
+	tr := testutil.New(t)
+	tr.Write("résumé.txt", "a\n")
+	tr.Commit("init")
+	tr.Write("résumé.txt", "b\n")
+	r, _ := gitx.Open(tr.Dir)
+	fs, _ := r.Diff("HEAD", "")
+	if len(fs) != 1 || fs[0].Path != "résumé.txt" {
+		t.Fatalf("got %+v", fs)
+	}
+}
