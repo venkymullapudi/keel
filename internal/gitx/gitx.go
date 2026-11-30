@@ -82,6 +82,9 @@ func (r *Repo) Identity() string {
 
 // Branch returns the current branch name ("HEAD" when detached).
 func (r *Repo) Branch() string {
+	if out, err := r.Run("symbolic-ref", "-q", "--short", "HEAD"); err == nil && out != "" {
+		return out // works before the first commit too
+	}
 	out, err := r.Run("rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return "HEAD"
@@ -110,6 +113,9 @@ func (r *Repo) DefaultBase() string {
 		if r.Exists(c) {
 			return c
 		}
+	}
+	if !r.HasCommits() {
+		return r.Branch()
 	}
 	return "HEAD"
 }

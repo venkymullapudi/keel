@@ -859,7 +859,9 @@ func (a *App) cmdAdvise(args []string) error {
 		t.Header(a.Out, map[string]string{advise.Cost: "Cost", advise.CI: "CI", advise.Architecture: "Architecture"}[k])
 		for _, x := range group {
 			fmt.Fprintf(a.Out, "  %s %s %s\n", icon[k], t.Bold(x.Title), t.Dim(x.Path))
-			fmt.Fprintf(a.Out, "    %s\n", t.Dim(t.Trunc(x.Detail, 160)))
+			for _, l := range t.Wrap(x.Detail, 84) {
+				fmt.Fprintf(a.Out, "    %s\n", t.Dim(l))
+			}
 		}
 	}
 	fmt.Fprintln(a.Out)

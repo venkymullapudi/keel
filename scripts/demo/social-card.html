@@ -1,0 +1,23 @@
+<!-- Source for docs/social-card.png (1200x675). Put the last frame of docs/radar.gif next to it as radar-last-frame.png and screenshot at 1200x675. -->
+<!doctype html><meta charset=utf-8><style>
+html,body{margin:0;width:1200px;height:675px;overflow:hidden;background:#0b0d12;font-family:Inter,sans-serif;color:#f4f4f5}
+.l{position:absolute;left:64px;top:70px;width:420px}
+.logo{display:flex;align-items:center;gap:12px;font-size:44px;font-weight:800;letter-spacing:-.03em}
+.logo svg{width:44px;height:44px}
+h1{font-size:40px;line-height:1.12;letter-spacing:-.03em;margin:34px 0 18px;font-weight:700}
+h1 em{font-style:normal;color:#7aa2f7}
+p{color:#9ca3af;font-size:19px;line-height:1.5;margin:0 0 26px}
+ul{list-style:none;padding:0;margin:0;font-size:17px;color:#d4d4d8}
+li{margin:9px 0;display:flex;gap:10px}li b{color:#7aa2f7;width:20px}
+.r{position:absolute;right:-40px;top:96px;width:700px;border-radius:14px;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.6),0 0 0 1px #262b36}
+.r img{display:block;width:100%}
+.foot{position:absolute;left:64px;bottom:44px;font:15px "DejaVu Sans Mono",monospace;color:#6b7280}
+</style>
+<div class=l>
+ <div class=logo><svg viewBox="0 0 32 32"><path d="M5 9h22l-4.5 13h-13z" fill="#7aa2f7"/><path d="M16 22v6" stroke="#7aa2f7" stroke-width="3" stroke-linecap="round"/></svg>keel</div>
+ <h1>Git tracks <em>what</em> changed.<br>Keel tracks <em>why</em>.</h1>
+ <p>Intent control for teams of humans and AI agents.</p>
+ <ul><li><b>◆</b>Every change carries its prompt</li><li><b>✕</b>See agent collisions before the PR</li><li><b>⚡</b>Run only the tests you touched</li><li><b>▲</b>Ship in risk-scored stages</li></ul>
+</div>
+<div class=r><img src="radar-last-frame.png"></div>
+<div class=foot>go install github.com/venkymullapudi/keel/cmd/keel@latest</div>
