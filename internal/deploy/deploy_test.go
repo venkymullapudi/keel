@@ -1,3 +1,5 @@
+//go:build !keel_lean
+
 package deploy_test
 
 import (

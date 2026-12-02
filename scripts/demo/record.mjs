@@ -46,6 +46,10 @@ const scenes = {
   advise: [
     { cmd: "keel advise" },
   ],
+  setup: [
+    { cmd: "keel-setup --yes --print" },
+    { cmd: "keel-setup --list | head -8" },
+  ],
   integrations: [
     { cmd: "keel doctor" },
     { cmd: "keel ci init gitlab" },

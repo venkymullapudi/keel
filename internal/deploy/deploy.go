@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/venkymullapudi/keel/internal/modules"
 	"github.com/venkymullapudi/keel/internal/secrets"
 	"github.com/venkymullapudi/keel/internal/ship"
-	"github.com/venkymullapudi/keel/internal/xexec"
 )
 
 // Spec configures a driver or check: {"type": "istio", "with": {...}}.
@@ -220,25 +220,32 @@ func (h hookCheck) Check(ctx context.Context, pct int) error { return h.t.Health
 
 // ---- drivers -----------------------------------------------------------------
 
+var (
+	driverCtors = map[string]func(map[string]string) Driver{}
+	checkCtors  = map[string]func(map[string]string, ship.Hooks) (Check, error){}
+	moduleOf    = map[string]string{"istio": "istio", "argo-rollouts": "argo-rollouts", "cloudrun": "cloudrun", "lambda": "lambda",
+		"launchdarkly": "launchdarkly", "unleash": "unleash", "prometheus": "prometheus"}
+)
+
+func registerDriver(typ string, f func(map[string]string) Driver) {
+	driverCtors[typ] = f
+	modules.Register(moduleOf[typ])
+}
+
+func registerCheck(typ string, f func(map[string]string, ship.Hooks) (Check, error)) {
+	checkCtors[typ] = f
+	modules.Register(moduleOf[typ])
+}
+
 func newDriver(typ string, o map[string]string) (Driver, error) {
 	if err := require("driver", Drivers, typ, o); err != nil {
 		return nil, err
 	}
-	switch typ {
-	case "istio":
-		return &istio{o}, nil
-	case "argo-rollouts":
-		return &argo{o: o}, nil
-	case "cloudrun":
-		return &cloudRun{o}, nil
-	case "lambda":
-		return &lambda{o}, nil
-	case "launchdarkly":
-		return &launchDarkly{o}, nil
-	case "unleash":
-		return &unleash{o}, nil
+	f, ok := driverCtors[typ]
+	if !ok {
+		return nil, fmt.Errorf("driver %q: %s", typ, modules.Missing(moduleOf[typ]))
 	}
-	return nil, fmt.Errorf("unknown driver %q", typ)
+	return f(o), nil
 }
 
 func kubectl(o map[string]string, args ...string) []string {
@@ -258,133 +265,6 @@ func atoiDefault(s string, d int) int {
 	}
 	return d
 }
-
-// istio rewrites the weights of two routes in a VirtualService.
-type istio struct{ o map[string]string }
-
-func (d *istio) set(ctx context.Context, pct int) error {
-	route := atoiDefault(d.o["route"], 0)
-	stable, canary := atoiDefault(d.o["stable_index"], 0), atoiDefault(d.o["canary_index"], 1)
-	patch, _ := json.Marshal([]map[string]any{
-		{"op": "replace", "path": fmt.Sprintf("/spec/http/%d/route/%d/weight", route, stable), "value": 100 - pct},
-		{"op": "replace", "path": fmt.Sprintf("/spec/http/%d/route/%d/weight", route, canary), "value": pct},
-	})
-	_, err := xexec.Run(ctx, nil, "kubectl", kubectl(d.o, "patch", "virtualservice", d.o["virtualservice"], "--type=json", "-p", string(patch))...)
-	return err
-}
-func (d *istio) SetTraffic(ctx context.Context, pct, _ int) error { return d.set(ctx, pct) }
-func (d *istio) Rollback(ctx context.Context) error               { return d.set(ctx, 0) }
-
-// argo starts (optionally) and promotes an Argo Rollout step by step. Keel's
-// stages should mirror the pauses in the Rollout's canary steps.
-type argo struct{ o map[string]string }
-
-func (d *argo) SetTraffic(ctx context.Context, pct, stage int) error {
-	var args []string
-	switch {
-	case stage == 1 && d.o["image"] != "":
-		args = []string{"set", "image", d.o["rollout"], d.o["image"]}
-	case stage == 1:
-		return nil // rollout already started by your pipeline
-	case pct >= 100:
-		args = []string{"promote", d.o["rollout"], "--full"}
-	default:
-		args = []string{"promote", d.o["rollout"]}
-	}
-	_, err := xexec.Run(ctx, nil, "kubectl", kubectl(d.o, append([]string{"argo", "rollouts"}, args...)...)...)
-	return err
-}
-
-func (d *argo) Rollback(ctx context.Context) error {
-	_, err := xexec.Run(ctx, nil, "kubectl", kubectl(d.o, "argo", "rollouts", "abort", d.o["rollout"])...)
-	return err
-}
-
-// cloudRun splits traffic between the new revision and the rest.
-type cloudRun struct{ o map[string]string }
-
-func (d *cloudRun) set(ctx context.Context, pct int) error {
-	rev := d.o["revision"]
-	if rev == "" {
-		rev = "LATEST"
-	}
-	args := []string{"run", "services", "update-traffic", d.o["service"], "--region", d.o["region"], "--quiet"}
-	if d.o["project"] != "" {
-		args = append(args, "--project", d.o["project"])
-	}
-	if pct >= 100 && rev == "LATEST" {
-		args = append(args, "--to-latest")
-	} else {
-		args = append(args, "--to-revisions", fmt.Sprintf("%s=%d", rev, pct))
-	}
-	_, err := xexec.Run(ctx, nil, "gcloud", args...)
-	return err
-}
-func (d *cloudRun) SetTraffic(ctx context.Context, pct, _ int) error { return d.set(ctx, pct) }
-func (d *cloudRun) Rollback(ctx context.Context) error               { return d.set(ctx, 0) }
-
-// lambda shifts an alias's weighted routing to the new version.
-type lambda struct{ o map[string]string }
-
-func (d *lambda) run(ctx context.Context, extra ...string) error {
-	args := []string{"lambda", "update-alias", "--function-name", d.o["function"], "--name", d.o["alias"]}
-	if d.o["region"] != "" {
-		args = append(args, "--region", d.o["region"])
-	}
-	_, err := xexec.Run(ctx, nil, "aws", append(args, extra...)...)
-	return err
-}
-
-func (d *lambda) SetTraffic(ctx context.Context, pct, _ int) error {
-	if pct >= 100 {
-		return d.run(ctx, "--function-version", d.o["version"], "--routing-config", `{"AdditionalVersionWeights":{}}`)
-	}
-	rc, _ := json.Marshal(map[string]any{"AdditionalVersionWeights": map[string]float64{d.o["version"]: float64(pct) / 100}})
-	return d.run(ctx, "--routing-config", string(rc))
-}
-
-func (d *lambda) Rollback(ctx context.Context) error {
-	return d.run(ctx, "--routing-config", `{"AdditionalVersionWeights":{}}`)
-}
-
-// launchDarkly sets a flag's fallthrough to a percentage rollout.
-type launchDarkly struct{ o map[string]string }
-
-func (d *launchDarkly) set(ctx context.Context, pct int) error {
-	api := strings.TrimRight(d.o["api"], "/")
-	if api == "" {
-		api = "https://app.launchdarkly.com"
-	}
-	body := map[string]any{
-		"environmentKey": d.o["environment"],
-		"comment":        fmt.Sprintf("keel: rollout to %d%%", pct),
-		"instructions": []map[string]any{{
-			"kind":           "updateFallthroughVariationOrRollout",
-			"rolloutWeights": map[string]int{d.o["on"]: pct * 1000, d.o["off"]: (100 - pct) * 1000},
-		}},
-	}
-	u := fmt.Sprintf("%s/api/v2/flags/%s/%s", api, url.PathEscape(d.o["project"]), url.PathEscape(d.o["flag"]))
-	return send(ctx, http.MethodPatch, u, body, map[string]string{
-		"Authorization": d.o["token"],
-		"Content-Type":  "application/json; domain-model=launchdarkly.semanticpatch",
-	})
-}
-func (d *launchDarkly) SetTraffic(ctx context.Context, pct, _ int) error { return d.set(ctx, pct) }
-func (d *launchDarkly) Rollback(ctx context.Context) error               { return d.set(ctx, 0) }
-
-// unleash updates a flexibleRollout strategy's percentage.
-type unleash struct{ o map[string]string }
-
-func (d *unleash) set(ctx context.Context, pct int) error {
-	u := fmt.Sprintf("%s/api/admin/projects/%s/features/%s/environments/%s/strategies/%s",
-		strings.TrimRight(d.o["url"], "/"), url.PathEscape(d.o["project"]), url.PathEscape(d.o["feature"]),
-		url.PathEscape(d.o["environment"]), url.PathEscape(d.o["strategy"]))
-	body := map[string]any{"name": "flexibleRollout", "parameters": map[string]string{
-		"rollout": strconv.Itoa(pct), "stickiness": "default", "groupId": d.o["feature"]}}
-	return send(ctx, http.MethodPut, u, body, map[string]string{"Authorization": d.o["token"], "Content-Type": "application/json"})
-}
-func (d *unleash) SetTraffic(ctx context.Context, pct, _ int) error { return d.set(ctx, pct) }
-func (d *unleash) Rollback(ctx context.Context) error               { return d.set(ctx, 0) }
 
 func send(ctx context.Context, method, u string, body any, hdr map[string]string) error {
 	b, _ := json.Marshal(body)
@@ -426,24 +306,16 @@ func newCheck(typ string, o map[string]string, hooks ship.Hooks) (Check, error) 
 	switch typ {
 	case "http":
 		return &httpCheck{o}, nil
-	case "prometheus":
-		if o["max"] == "" && o["min"] == "" {
-			return nil, fmt.Errorf("prometheus check needs with.max or with.min")
-		}
-		for _, k := range []string{"max", "min"} {
-			if o[k] != "" {
-				if _, err := strconv.ParseFloat(o[k], 64); err != nil {
-					return nil, fmt.Errorf("prometheus with.%s=%q is not a number", k, o[k])
-				}
-			}
-		}
-		return &promCheck{o}, nil
 	case "exec":
 		h := hooks
 		h.Health = o["command"]
 		return hookCheck{h.Target()}, nil
 	}
-	return nil, fmt.Errorf("unknown check %q", typ)
+	f, ok := checkCtors[typ]
+	if !ok {
+		return nil, fmt.Errorf("check %q: %s", typ, modules.Missing(moduleOf[typ]))
+	}
+	return f(o, hooks)
 }
 
 type httpCheck struct{ o map[string]string }
@@ -471,77 +343,6 @@ func (c *httpCheck) Check(ctx context.Context, _ int) error {
 	}
 	if s := c.o["contains"]; s != "" && !strings.Contains(string(body), s) {
 		return fmt.Errorf("GET %s: body does not contain %q", redactURL(c.o["url"]), s)
-	}
-	return nil
-}
-
-type promCheck struct{ o map[string]string }
-
-// Check runs an instant query. {{percent}} in the query is replaced with the
-// current stage's percentage. A query with no data counts as 0.
-func (c *promCheck) Check(ctx context.Context, pct int) error {
-	q := strings.ReplaceAll(c.o["query"], "{{percent}}", strconv.Itoa(pct))
-	u := strings.TrimRight(c.o["url"], "/") + "/api/v1/query?query=" + url.QueryEscape(q)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return err
-	}
-	if c.o["bearer"] != "" {
-		req.Header.Set("Authorization", "Bearer "+c.o["bearer"])
-	}
-	res, err := HTTP.Do(req)
-	if err != nil {
-		return fmt.Errorf("prometheus: %w", err)
-	}
-	defer res.Body.Close()
-	var doc struct {
-		Status string `json:"status"`
-		Error  string `json:"error"`
-		Data   struct {
-			ResultType string          `json:"resultType"`
-			Result     json.RawMessage `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&doc); err != nil {
-		return fmt.Errorf("prometheus: bad response (%s)", res.Status)
-	}
-	if doc.Status != "success" {
-		return fmt.Errorf("prometheus: %s", doc.Error)
-	}
-	var pair []any // [unix_time, "value"]
-	switch doc.Data.ResultType {
-	case "scalar":
-		_ = json.Unmarshal(doc.Data.Result, &pair)
-	case "vector":
-		var vec []struct {
-			Value []any `json:"value"`
-		}
-		_ = json.Unmarshal(doc.Data.Result, &vec)
-		if len(vec) > 1 {
-			return fmt.Errorf("prometheus: query returned %d series; aggregate it to one (e.g. sum(...))", len(vec))
-		}
-		if len(vec) == 1 {
-			pair = vec[0].Value
-		}
-	default:
-		return fmt.Errorf("prometheus: unsupported result type %q", doc.Data.ResultType)
-	}
-	val := 0.0 // no data (e.g. no errors yet) counts as 0
-	if len(pair) == 2 {
-		str, _ := pair[1].(string)
-		if val, err = strconv.ParseFloat(str, 64); err != nil {
-			return fmt.Errorf("prometheus: value %q is not a number", str)
-		}
-	}
-	if m := c.o["max"]; m != "" {
-		if lim, _ := strconv.ParseFloat(m, 64); val > lim {
-			return fmt.Errorf("prometheus: %s = %g, above max %s", q, val, m)
-		}
-	}
-	if m := c.o["min"]; m != "" {
-		if lim, _ := strconv.ParseFloat(m, 64); val < lim {
-			return fmt.Errorf("prometheus: %s = %g, below min %s", q, val, m)
-		}
 	}
 	return nil
 }

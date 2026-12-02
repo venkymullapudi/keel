@@ -30,17 +30,42 @@ Cloud Run, Lambda, LaunchDarkly, Unleash; Vault, 1Password and every major cloud
 | 📡 **Radar** | Live collision detection across every branch: *conflict* (same lines), *overlap* (same file), *claimed* (someone declared that path). |
 | 🎯 **Test impact** | Runs only the tests a change can reach. Exact for Go (import graph), heuristic for JS/TS, Python, Ruby. |
 | 🚦 **Staggered ship** | Scores risk 0–100 and turns it into a canary rollout: low risk goes 25% → 100%, high risk bakes at 1% and waits for a human. Auto-rollback on failed health checks. |
-| 💡 **Advise** | Hotspots, hidden coupling, Docker/CI/Kubernetes cost leaks — from your own history and config. |
+| 💡 **Advise** | Runs by itself after commits: hotspots, hidden coupling, CI/Docker/Kubernetes cost leaks — plus optional Claude-powered release and architecture advice. Each finding is posted to chat once. |
+| 💬 **Chat** | Slack, Microsoft Teams, Discord, Google Chat, Mattermost: new advice, rollouts, approvals, rollbacks (with an AI explanation of what went wrong) and conflicts. |
 | 🔌 **Integrations** | Opens PRs/MRs on 5 hosts, drops into 8 CI systems, drives 7 delivery systems, reads secrets from 11 backends. |
+| 🧩 **Only what you use** | The installer asks which tools you run and compiles a binary with just those. |
 | 🖥 **Dashboard** | `keel ui` — one clean page with all of the above, live. |
 
 ## Install
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/venkymullapudi/keel/main/install.sh | sh
+```
+
+<img src="docs/setup.gif" alt="keel-setup detects the repo's tools and builds a keel with only those integrations" width="820">
+
+The installer asks where your code is hosted, which CI you run, how you deploy, where you keep
+secrets, which chat app to notify and whether to use AI — pre-selecting what it finds in your repo —
+then compiles a keel containing only those integrations and adds a starter `.keel/config.json`
+(webhooks and keys as `env://` references, never values). Change your mind later with `keel setup`.
+
+| Build | Size (stripped) |
+|---|---|
+| Core only, or a typical team (GitHub · Actions · Istio · Prometheus · Vault · Slack) | 7.5 MB |
+| Everything | 13.9 MB |
+| …of which the AI module | ~6.3 MB |
+
+Unused integrations never run either way; the questionnaire just keeps them out of the binary.
+
+```bash
+# no questions: name the modules (keel-setup --list shows them all)
+curl -fsSL …/install.sh | sh -s -- --modules github,ci-github,istio,prometheus,vault,slack
+# everything
 go install github.com/venkymullapudi/keel/cmd/keel@latest
 ```
 
-Requires git ≥ 2.38. No other dependencies.
+Requires Go 1.25+ (keel is compiled for you) and git ≥ 2.38. `keel version` lists what your build contains;
+`keel doctor` warns when your repo uses something it doesn't.
 
 ## 60-second tour
 
@@ -212,6 +237,44 @@ keel secret list                              # formats + which backends are rea
 keel secret get op://Eng/GitHub/keel-token    # check a reference (masked; --reveal to print)
 ```
 
+### Automatic advice, AI and chat
+
+Advice runs on its own: after each commit, a background job checks for new conflicts with work in
+flight and — at most once per `advise.interval` (default 24h) and only when there are new commits —
+re-runs advice. Anything not reported before is posted to your chat targets. Nothing is posted twice.
+
+```json
+{
+  "ai":     { "enabled": true, "api_key": "op://Engineering/Anthropic/keel" },
+  "advise": { "auto": true, "interval": "24h" },
+  "notify": [
+    { "type": "slack", "url": "vault://secret/data/slack#webhook", "on": ["advice", "rollback", "conflict"] },
+    { "type": "teams", "url": "env://TEAMS_WEBHOOK" }
+  ]
+}
+```
+
+With `ai.enabled`, Claude (`claude-opus-5-5` by default; `ai.model` and `ai.effort` override) reviews your
+CI and deployment config, rollout history, hotspots and the rule-based findings, and adds suggestions
+for your release process, CI, cost and architecture — marked **AI** in the terminal, the dashboard
+and chat. When a rollout rolls back, it explains the likely cause in plain language, in the terminal
+and in the rollback message.
+
+What the AI sees: configuration, history and findings — **not your source code** unless you set
+`ai.include_source: true`. Anything that looks like a credential is stripped before it's sent. If the
+API is unreachable, Keel falls back to rule-based advice.
+
+| Event | Sent when |
+|---|---|
+| `advice` | new suggestions (automatic run or `keel advise --notify`) |
+| `ship` | a rollout starts and when it completes |
+| `gate` | a high-risk rollout waits for approval |
+| `rollback` | a health check fails and traffic is rolled back (with the AI's explanation) |
+| `conflict` | someone's in-flight work conflicts with yours (automatic, or `keel radar --notify`) |
+
+Chat: `slack`, `teams` (Workflows webhook), `discord`, `google-chat`, `mattermost`, or `webhook` (raw JSON).
+Turn the background job off with `"advise": {"auto": false}` or `KEEL_NO_AUTO=1`.
+
 ### Not supported
 
 Keel's core (intents in the branch, prompts in git notes, `git merge-tree` conflict detection) is
@@ -281,7 +344,8 @@ pr        write (or --open) a PR/MR: intent, prompts, radar, tests, risk
 ci        set up keel in your CI (8 systems)
 secret    check secret references (Vault, 1Password, AWS, GCP, Azure, …)
 doctor    check host, CI, delivery and secret integrations
-advise    architecture and cost suggestions from history
+advise    release, CI, cost and architecture suggestions (rules + AI; --notify)
+setup     choose integrations and rebuild keel with only those
 why       show the intent and prompt behind code
 log       history with intents and prompts
 intents   list intents here and on other branches
@@ -293,7 +357,8 @@ ui        open the local dashboard
 ## Development
 
 ```bash
-go test ./...
+go test ./...                                   # full build
+go test -tags keel_lean,keel_slack ./...        # a lean build
 node scripts/demo/record.mjs     # re-record the README GIFs from real runs (needs Playwright + ffmpeg)
 ```
 

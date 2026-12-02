@@ -6,7 +6,6 @@ package hosts
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/venkymullapudi/keel/internal/modules"
 )
 
 // Provider ids.
@@ -180,102 +181,68 @@ func New(remote Remote, provider, api, token string) (*Client, error) {
 // ErrNoToken is returned when no credential is configured.
 var ErrNoToken = errors.New("no token")
 
+// request is what a provider needs sent to open a PR.
+type request struct {
+	endpoint string
+	body     any
+	headers  map[string]string
+	pick     func(map[string]any) string // extracts the web URL from the reply
+}
+
+type builder func(c *Client, pr PR) (request, error)
+
+var builders = map[string]builder{}
+
+// moduleOf maps provider ids to their build module.
+var moduleOf = map[string]string{GitHub: "github", GitLab: "gitlab", Bitbucket: "bitbucket", Azure: "azure-devops", Gitea: "gitea"}
+
+func register(provider string, b builder) {
+	builders[provider] = b
+	modules.Register(moduleOf[provider])
+}
+
+// Available reports whether a provider is compiled into this build.
+func Available(provider string) bool { _, ok := builders[provider]; return ok }
+
 // CreatePR opens a pull/merge request and returns its web URL.
 func (c *Client) CreatePR(ctx context.Context, pr PR) (string, error) {
+	b, ok := builders[c.Provider]
+	if !ok {
+		return "", errors.New(modules.Missing(moduleOf[c.Provider]))
+	}
 	if c.Token == "" {
 		return "", fmt.Errorf("%w for %s: set host.token in .keel/config.json (a secret ref like op://… or vault://… works) or $%s",
 			ErrNoToken, c.Provider, DefaultTokenEnv[c.Provider][0])
 	}
-	r := c.Remote
-	var (
-		endpoint string
-		body     any
-		auth     string
-		pick     func(map[string]any) string
-	)
-	switch c.Provider {
-	case GitHub:
-		endpoint = fmt.Sprintf("%s/repos/%s/pulls", c.API, r.Path)
-		body = map[string]any{"title": pr.Title, "body": pr.Body, "head": pr.Head, "base": pr.Base, "draft": pr.Draft}
-		auth = "Bearer " + c.Token
-		pick = func(m map[string]any) string { return str(m["html_url"]) }
-	case Gitea:
-		endpoint = fmt.Sprintf("%s/repos/%s/pulls", c.API, r.Path)
-		title := pr.Title
-		if pr.Draft {
-			title = "WIP: " + title
-		}
-		body = map[string]any{"title": title, "body": pr.Body, "head": pr.Head, "base": pr.Base}
-		auth = "token " + c.Token
-		pick = func(m map[string]any) string { return str(m["html_url"]) }
-	case GitLab:
-		endpoint = fmt.Sprintf("%s/projects/%s/merge_requests", c.API, url.PathEscape(r.Path))
-		title := pr.Title
-		if pr.Draft {
-			title = "Draft: " + title
-		}
-		body = map[string]any{"source_branch": pr.Head, "target_branch": pr.Base, "title": title, "description": pr.Body, "remove_source_branch": true}
-		pick = func(m map[string]any) string { return str(m["web_url"]) }
-	case Bitbucket:
-		endpoint = fmt.Sprintf("%s/repositories/%s/pullrequests", c.API, r.Path)
-		body = map[string]any{"title": pr.Title, "description": pr.Body, "draft": pr.Draft,
-			"source": map[string]any{"branch": map[string]string{"name": pr.Head}}, "destination": map[string]any{"branch": map[string]string{"name": pr.Base}}}
-		if strings.Contains(c.Token, ":") { // username:app-password
-			auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.Token))
-		} else {
-			auth = "Bearer " + c.Token
-		}
-		pick = func(m map[string]any) string {
-			links, _ := m["links"].(map[string]any)
-			html, _ := links["html"].(map[string]any)
-			return str(html["href"])
-		}
-	case Azure:
-		p := strings.SplitN(r.Path, "/", 3)
-		if len(p) != 3 {
-			return "", fmt.Errorf("azure remote %q is not org/project/repo", r.Path)
-		}
-		endpoint = fmt.Sprintf("%s/%s/%s/_apis/git/repositories/%s/pullrequests?api-version=7.1", c.API, p[0], url.PathEscape(p[1]), url.PathEscape(p[2]))
-		body = map[string]any{"sourceRefName": "refs/heads/" + pr.Head, "targetRefName": "refs/heads/" + pr.Base,
-			"title": pr.Title, "description": truncate(pr.Body, 4000), "isDraft": pr.Draft}
-		auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(":"+c.Token))
-		pick = func(m map[string]any) string {
-			id := fmt.Sprint(m["pullRequestId"])
-			if id == "" || id == "<nil>" {
-				return ""
-			}
-			return fmt.Sprintf("https://dev.azure.com/%s/%s/_git/%s/pullrequest/%s", p[0], url.PathEscape(p[1]), url.PathEscape(p[2]), id)
-		}
-	default:
-		return "", fmt.Errorf("unknown provider %q", c.Provider)
+	rq, err := b(c, pr)
+	if err != nil {
+		return "", err
 	}
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
+	raw, _ := json.Marshal(rq.body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rq.endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "keel")
-	if c.Provider == GitLab {
-		req.Header.Set("PRIVATE-TOKEN", c.Token)
-	} else {
-		req.Header.Set("Authorization", auth)
+	for k, v := range rq.headers {
+		req.Header.Set(k, v)
 	}
 	res, err := c.HTTP.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode >= 300 {
-		return "", fmt.Errorf("%s: %s: %s", c.Provider, res.Status, apiMessage(raw))
+		return "", fmt.Errorf("%s: %s: %s", c.Provider, res.Status, apiMessage(body))
 	}
 	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	if err := json.Unmarshal(body, &m); err != nil {
 		return "", fmt.Errorf("%s: unexpected response", c.Provider)
 	}
-	u := pick(m)
+	u := rq.pick(m)
 	if u == "" {
 		return "", fmt.Errorf("%s: response had no URL", c.Provider)
 	}

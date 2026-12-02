@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/venkymullapudi/keel/internal/modules"
 )
 
 // Provider is one CI system.
@@ -26,145 +28,15 @@ type Provider struct {
 
 const install = "go install github.com/venkymullapudi/keel/cmd/keel@latest"
 
-// Providers lists every supported CI system.
-var Providers = []*Provider{
-	{
-		ID: "github", Name: "GitHub Actions", Env: []string{"GITHUB_ACTIONS"}, BaseEnv: []string{"GITHUB_BASE_REF"},
-		File: ".github/workflows/keel.yml",
-		Template: `name: keel
-on: [pull_request]
-concurrency:
-  group: keel-${{ github.ref }}
-  cancel-in-progress: true
-jobs:
-  keel:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      # set up your language toolchain here
-      - uses: venkymullapudi/keel@main
-        with: { command: radar }
-      - uses: venkymullapudi/keel@main
-        with: { command: test }
-      - uses: venkymullapudi/keel@main
-        with: { command: pr }
-`,
-	},
-	{
-		ID: "gitlab", Name: "GitLab CI", Env: []string{"GITLAB_CI"}, BaseEnv: []string{"CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "CI_DEFAULT_BRANCH"},
-		File: ".gitlab-ci.yml",
-		Template: `keel:
-  stage: test
-  image: golang:1.22
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  variables:
-    GIT_DEPTH: "0"
-  script:
-    - ` + install + `
-    - git fetch origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
-    - keel radar --strict
-    - keel test --ci
-`,
-	},
-	{
-		ID: "circleci", Name: "CircleCI", Env: []string{"CIRCLECI"}, BaseEnv: []string{"KEEL_BASE"},
-		File: ".circleci/config.yml",
-		Template: `version: 2.1
-jobs:
-  keel:
-    docker:
-      - image: cimg/go:1.22
-    steps:
-      - checkout
-      - run: ` + install + `
-      # CircleCI does not expose the PR target branch; keel falls back to origin/HEAD.
-      # Set KEEL_BASE in project settings to override.
-      - run: keel radar --strict
-      - run: keel test --ci
-workflows:
-  keel:
-    jobs: [keel]
-`,
-	},
-	{
-		ID: "jenkins", Name: "Jenkins", Env: []string{"JENKINS_URL"}, BaseEnv: []string{"CHANGE_TARGET", "ghprbTargetBranch", "gitlabTargetBranch"},
-		File: "Jenkinsfile.keel",
-		Template: `// Add this stage to your Jenkinsfile (multibranch pipelines set CHANGE_TARGET on PR builds).
-stage('keel') {
-  when { changeRequest() }
-  steps {
-    sh '` + install + `'
-    sh 'git fetch --no-tags origin "+refs/heads/${CHANGE_TARGET}:refs/remotes/origin/${CHANGE_TARGET}"'
-    sh '"$(go env GOPATH)/bin/keel" radar --strict'
-    sh '"$(go env GOPATH)/bin/keel" test --ci'
-  }
-}
-`,
-	},
-	{
-		ID: "buildkite", Name: "Buildkite", Env: []string{"BUILDKITE"}, BaseEnv: []string{"BUILDKITE_PULL_REQUEST_BASE_BRANCH"},
-		File: ".buildkite/pipeline.keel.yml",
-		Template: `steps:
-  - label: ":anchor: keel"
-    if: build.pull_request.id != null
-    commands:
-      - ` + install + `
-      - git fetch origin "$BUILDKITE_PULL_REQUEST_BASE_BRANCH"
-      - keel radar --strict
-      - keel test --ci
-`,
-	},
-	{
-		ID: "azure", Name: "Azure Pipelines", Env: []string{"TF_BUILD"}, BaseEnv: []string{"SYSTEM_PULLREQUEST_TARGETBRANCH"},
-		File: "azure-pipelines.keel.yml",
-		Template: `pr: [main]
-pool: { vmImage: ubuntu-latest }
-steps:
-  - checkout: self
-    fetchDepth: 0
-  - script: ` + install + `
-  - script: $(go env GOPATH)/bin/keel radar --strict
-  - script: $(go env GOPATH)/bin/keel test --ci
-`,
-	},
-	{
-		ID: "bitbucket", Name: "Bitbucket Pipelines", Env: []string{"BITBUCKET_BUILD_NUMBER"}, BaseEnv: []string{"BITBUCKET_PR_DESTINATION_BRANCH"},
-		File: "bitbucket-pipelines.yml",
-		Template: `image: golang:1.22
-clone:
-  depth: full
-pipelines:
-  pull-requests:
-    '**':
-      - step:
-          name: keel
-          script:
-            - ` + install + `
-            - git fetch origin "$BITBUCKET_PR_DESTINATION_BRANCH"
-            - keel radar --strict
-            - keel test --ci
-`,
-	},
-	{
-		ID: "drone", Name: "Drone / Woodpecker", Env: []string{"DRONE", "CI_SYSTEM_NAME"}, BaseEnv: []string{"DRONE_TARGET_BRANCH", "CI_COMMIT_TARGET_BRANCH"},
-		File: ".drone.keel.yml",
-		Template: `kind: pipeline
-type: docker
-name: keel
-trigger:
-  event: [pull_request]
-steps:
-  - name: keel
-    image: golang:1.22
-    commands:
-      - git fetch origin "$DRONE_TARGET_BRANCH"
-      - ` + install + `
-      - keel radar --strict
-      - keel test --ci
-`,
-	},
+// Providers lists the CI systems compiled into this build, in a fixed order.
+var Providers []*Provider
+
+var order = map[string]int{"github": 0, "gitlab": 1, "circleci": 2, "jenkins": 3, "buildkite": 4, "azure": 5, "bitbucket": 6, "drone": 7}
+
+func register(p *Provider) {
+	Providers = append(Providers, p)
+	sort.SliceStable(Providers, func(i, j int) bool { return order[Providers[i].ID] < order[Providers[j].ID] })
+	modules.Register("ci-" + p.ID)
 }
 
 // ByID finds a provider.

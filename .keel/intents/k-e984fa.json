@@ -1,0 +1,11 @@
+{
+  "id": "k-e984fa",
+  "title": "Automatic AI advice, chat, modular builds",
+  "prompt": "Advise should be automatic and integrated with an LLM and chat software; ship only the integrations each team needs via an install questionnaire (fully tailored binary per team)",
+  "author": "Claude \u003cnoreply@anthropic.com\u003e",
+  "agent": "claude-code",
+  "branch": "main",
+  "status": "active",
+  "created_at": "2026-12-02T16:42:33Z",
+  "updated_at": "2026-12-02T16:42:33Z"
+}

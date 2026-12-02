@@ -14,13 +14,10 @@ package secrets
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/venkymullapudi/keel/internal/modules"
 	"github.com/venkymullapudi/keel/internal/xexec"
 )
 
@@ -74,6 +72,9 @@ func (r *Resolver) Parse(s string) (Ref, error) {
 	}
 	scheme := s[:i]
 	if _, ok := r.backends[scheme]; !ok {
+		if m, known := schemeModule[scheme]; known {
+			return Ref{}, fmt.Errorf("%s: %s", s, modules.Missing(m))
+		}
 		return Ref{}, ErrNotRef
 	}
 	rest := s[i+3:]
@@ -172,21 +173,11 @@ func (r *Resolver) Backends() []*Backend {
 // Register adds or replaces a backend.
 func (r *Resolver) Register(b *Backend) { r.backends[b.Scheme] = b }
 
-// New returns a resolver with every built-in backend.
+// New returns a resolver with the env:// and file:// backends plus every
+// optional backend compiled into this build.
 func New(dir string) *Resolver {
 	r := &Resolver{Getenv: os.Getenv, HTTP: &http.Client{Timeout: 30 * time.Second}, Dir: dir,
 		backends: map[string]*Backend{}, cache: map[string]string{}}
-	cli := func(name string) func() string {
-		return func() string {
-			if xexec.Has(name) {
-				return ""
-			}
-			return "`" + name + "` CLI not on PATH"
-		}
-	}
-	run := func(ctx context.Context, name string, args ...string) (string, error) {
-		return xexec.Run(ctx, nil, name, args...)
-	}
 	r.Register(&Backend{Scheme: "env", Name: "environment", Doc: "env://VAR",
 		Get: func(_ context.Context, ref Ref) (string, error) {
 			v := r.Getenv(ref.Path)
@@ -212,94 +203,36 @@ func New(dir string) *Resolver {
 			return field(strings.TrimRight(string(b), "\r\n"), ref.Field)
 		},
 		Ready: func() string { return "" }})
-	r.Register(&Backend{Scheme: "vault", Name: "HashiCorp Vault", Doc: "vault://secret/data/app#key (API path; KV v1 and v2)",
-		Get: r.vault,
-		Ready: func() string {
-			if r.Getenv("VAULT_ADDR") == "" {
-				return "$VAULT_ADDR not set"
-			}
-			if r.vaultToken() == "" {
-				return "no $VAULT_TOKEN or ~/.vault-token (run `vault login`)"
-			}
-			return ""
-		}})
-	r.Register(&Backend{Scheme: "op", Name: "1Password", Doc: "op://vault/item/field",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			return run(ctx, "op", "read", "--no-newline", ref.Raw)
-		}, Ready: cli("op")})
-	r.Register(&Backend{Scheme: "aws-sm", Name: "AWS Secrets Manager", Doc: "aws-sm://secret-id[#json.key]",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			v, err := run(ctx, "aws", "secretsmanager", "get-secret-value", "--secret-id", ref.Path, "--query", "SecretString", "--output", "text")
-			if err != nil {
-				return "", err
-			}
-			return field(v, ref.Field)
-		}, Ready: cli("aws")})
-	r.Register(&Backend{Scheme: "aws-ssm", Name: "AWS SSM Parameter Store", Doc: "aws-ssm:///path/to/param",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			return run(ctx, "aws", "ssm", "get-parameter", "--name", ref.Path, "--with-decryption", "--query", "Parameter.Value", "--output", "text")
-		}, Ready: cli("aws")})
-	r.Register(&Backend{Scheme: "gcp-sm", Name: "Google Secret Manager", Doc: "gcp-sm://project/secret[/version][#json.key]",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			p := strings.Split(ref.Path, "/")
-			if len(p) < 2 {
-				return "", errors.New("want gcp-sm://project/secret[/version]")
-			}
-			ver := "latest"
-			if len(p) > 2 {
-				ver = p[2]
-			}
-			v, err := run(ctx, "gcloud", "secrets", "versions", "access", ver, "--secret", p[1], "--project", p[0])
-			if err != nil {
-				return "", err
-			}
-			return field(v, ref.Field)
-		}, Ready: cli("gcloud")})
-	r.Register(&Backend{Scheme: "azure-kv", Name: "Azure Key Vault", Doc: "azure-kv://vault-name/secret-name",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			vault, name, ok := strings.Cut(ref.Path, "/")
-			if !ok {
-				return "", errors.New("want azure-kv://vault-name/secret-name")
-			}
-			v, err := run(ctx, "az", "keyvault", "secret", "show", "--vault-name", vault, "--name", name, "--query", "value", "-o", "tsv")
-			if err != nil {
-				return "", err
-			}
-			return field(v, ref.Field)
-		}, Ready: cli("az")})
-	r.Register(&Backend{Scheme: "doppler", Name: "Doppler", Doc: "doppler://project/config/NAME",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			p := strings.Split(ref.Path, "/")
-			if len(p) != 3 {
-				return "", errors.New("want doppler://project/config/NAME")
-			}
-			return run(ctx, "doppler", "secrets", "get", p[2], "--plain", "--project", p[0], "--config", p[1])
-		}, Ready: cli("doppler")})
-	r.Register(&Backend{Scheme: "bws", Name: "Bitwarden Secrets Manager", Doc: "bws://secret-uuid",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			v, err := run(ctx, "bws", "secret", "get", ref.Path, "--output", "json")
-			if err != nil {
-				return "", err
-			}
-			return field(v, orDefault(ref.Field, "value"))
-		}, Ready: cli("bws")})
-	r.Register(&Backend{Scheme: "k8s", Name: "Kubernetes Secret", Doc: "k8s://namespace/secret#key",
-		Get: func(ctx context.Context, ref Ref) (string, error) {
-			ns, name, ok := strings.Cut(ref.Path, "/")
-			if !ok || ref.Field == "" {
-				return "", errors.New("want k8s://namespace/secret#key")
-			}
-			v, err := run(ctx, "kubectl", "get", "secret", name, "-n", ns, "-o", "jsonpath={.data."+strings.ReplaceAll(ref.Field, ".", `\.`)+"}")
-			if err != nil {
-				return "", err
-			}
-			if v == "" {
-				return "", fmt.Errorf("key %q not found", ref.Field)
-			}
-			b, err := base64.StdEncoding.DecodeString(v)
-			return string(b), err
-		}, Ready: cli("kubectl")})
+	for _, add := range optional {
+		add(r)
+	}
 	return r
+}
+
+// optional backends register here from their module files.
+var optional []func(*Resolver)
+
+// schemeModule maps every known scheme to the module that provides it, so a
+// reference to a backend that isn't compiled in fails loudly instead of being
+// used as a literal value.
+var schemeModule = map[string]string{"vault": "vault", "op": "1password", "aws-sm": "aws-secrets", "aws-ssm": "aws-secrets", "gcp-sm": "gcp-secrets", "azure-kv": "azure-keyvault", "doppler": "doppler", "bws": "bitwarden", "k8s": "k8s-secrets"}
+
+func addBackend(module string, f func(*Resolver)) {
+	optional = append(optional, f)
+	modules.Register(module)
+}
+
+func cliReady(name string) func() string {
+	return func() string {
+		if xexec.Has(name) {
+			return ""
+		}
+		return "`" + name + "` CLI not on PATH"
+	}
+}
+
+func run(ctx context.Context, name string, args ...string) (string, error) {
+	return xexec.Run(ctx, nil, name, args...)
 }
 
 func orDefault(s, d string) string {
@@ -336,75 +269,4 @@ func field(v, key string) (string, error) {
 		b, _ := json.Marshal(x)
 		return string(b), nil
 	}
-}
-
-func (r *Resolver) vaultToken() string {
-	if t := r.Getenv("VAULT_TOKEN"); t != "" {
-		return t
-	}
-	h, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	b, err := os.ReadFile(filepath.Join(h, ".vault-token"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
-
-func (r *Resolver) vault(ctx context.Context, ref Ref) (string, error) {
-	addr := strings.TrimRight(r.Getenv("VAULT_ADDR"), "/")
-	if addr == "" {
-		return "", errors.New("$VAULT_ADDR is not set")
-	}
-	tok := r.vaultToken()
-	if tok == "" {
-		return "", errors.New("no Vault token: set $VAULT_TOKEN or run `vault login`")
-	}
-	u := addr + "/v1/" + strings.TrimLeft(ref.Path, "/")
-	if _, err := url.Parse(u); err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("X-Vault-Token", tok)
-	if ns := r.Getenv("VAULT_NAMESPACE"); ns != "" {
-		req.Header.Set("X-Vault-Namespace", ns)
-	}
-	res, err := r.HTTP.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("vault returned %s", res.Status)
-	}
-	var doc struct {
-		Data map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return "", errors.New("unexpected vault response")
-	}
-	data := doc.Data
-	if inner, ok := data["data"].(map[string]any); ok { // KV v2
-		if _, meta := data["metadata"]; meta {
-			data = inner
-		}
-	}
-	if ref.Field == "" {
-		if len(data) == 1 {
-			for _, v := range data {
-				if s, ok := v.(string); ok {
-					return s, nil
-				}
-			}
-		}
-		return "", errors.New("secret has several keys; add #key")
-	}
-	b, _ := json.Marshal(data)
-	return field(string(b), ref.Field)
 }

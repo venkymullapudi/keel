@@ -21,6 +21,7 @@ const (
 	Architecture = "architecture"
 	Cost         = "cost"
 	CI           = "ci"
+	Release      = "release"
 )
 
 // Advice is one suggestion.
@@ -29,7 +30,13 @@ type Advice struct {
 	Title  string `json:"title"`
 	Detail string `json:"detail"`
 	Path   string `json:"path,omitempty"`
-	Weight int    `json:"weight"` // higher = more important
+	Weight int    `json:"weight"`           // higher = more important
+	Source string `json:"source,omitempty"` // "" = rules, "ai" = model suggestion
+}
+
+// Fingerprint identifies a suggestion across runs (for "only tell me once").
+func (a Advice) Fingerprint() string {
+	return strings.ToLower(a.Kind + "|" + a.Path + "|" + strings.Join(strings.Fields(a.Title), " "))
 }
 
 // Options tunes the analysis.
@@ -76,12 +83,12 @@ func Run(repo *gitx.Repo, o Options) ([]Advice, error) {
 		reported[h.f] = true
 		out = append(out, Advice{Architecture, "Hotspot: split " + path.Base(h.f),
 			fmt.Sprintf("%d lines, changed in %d of the last %d commits. Big files that change often attract merge conflicts and bugs; split it along the seams that change for different reasons.", sizes[h.f], churn[h.f], o.Commits),
-			h.f, 60 - i*5})
+			h.f, 60 - i*5, ""})
 	}
 	for f, n := range sizes {
 		if n >= o.LargeFile && !reported[f] {
 			out = append(out, Advice{Architecture, "Large file: " + path.Base(f),
-				fmt.Sprintf("%d lines. Consider breaking it up before agents start editing it in parallel.", n), f, 30})
+				fmt.Sprintf("%d lines. Consider breaking it up before agents start editing it in parallel.", n), f, 30, ""})
 		}
 	}
 	// change coupling across directories = hidden dependency
@@ -106,7 +113,7 @@ func Run(repo *gitx.Repo, o Options) ([]Advice, error) {
 		}
 		out = append(out, Advice{Architecture, "Hidden coupling",
 			fmt.Sprintf("%s and %s changed together %d times. They live in different modules but behave like one; move the shared concept into one place or add an explicit interface.", c.a, c.b, c.n),
-			c.a, 45})
+			c.a, 45, ""})
 	}
 
 	out = append(out, dockerAdvice(repo, files)...)
@@ -194,19 +201,19 @@ func dockerAdvice(repo *gitx.Repo, files []string) []Advice {
 		froms := fromRe.FindAllStringSubmatch(s, -1)
 		if len(froms) == 1 {
 			out = append(out, Advice{Cost, "Use a multi-stage Docker build",
-				"Single-stage image ships the compiler and build cache to production. A builder stage plus a slim/distroless runtime stage typically cuts image size 60-90%, which means cheaper registry storage, faster pulls and faster autoscaling.", f, 55})
+				"Single-stage image ships the compiler and build cache to production. A builder stage plus a slim/distroless runtime stage typically cuts image size 60-90%, which means cheaper registry storage, faster pulls and faster autoscaling.", f, 55, ""})
 		}
 		for i, m := range froms {
 			img := strings.ToLower(m[1])
 			// only the final stage ships; builder stages may be as fat as they like
 			if fat(img) && i == len(froms)-1 {
 				out = append(out, Advice{Cost, "Slim base image: " + m[1],
-					"Full OS base images are hundreds of MB. Switch the runtime stage to a -slim, -alpine or distroless variant.", f, 40})
+					"Full OS base images are hundreds of MB. Switch the runtime stage to a -slim, -alpine or distroless variant.", f, 40, ""})
 				break
 			}
 			if strings.HasSuffix(img, ":latest") || !strings.Contains(img, ":") && !strings.Contains(img, "@") && img != "scratch" && !isStageRef(s, img) {
 				out = append(out, Advice{CI, "Pin base image " + m[1],
-					"Unpinned images make builds non-reproducible and bust the layer cache. Pin a version tag or digest.", f, 20})
+					"Unpinned images make builds non-reproducible and bust the layer cache. Pin a version tag or digest.", f, 20, ""})
 				break
 			}
 		}
@@ -217,7 +224,7 @@ func dockerAdvice(repo *gitx.Repo, files []string) []Advice {
 		}
 		if !has[di] && !has[".dockerignore"] {
 			out = append(out, Advice{Cost, "Add a .dockerignore",
-				"Without it the whole repo (including .git and node_modules) is sent as build context, slowing every build.", f, 25})
+				"Without it the whole repo (including .git and node_modules) is sent as build context, slowing every build.", f, 25, ""})
 		}
 	}
 	return out
@@ -280,7 +287,7 @@ func ciAdvice(repo *gitx.Repo, files []string) []Advice {
 				how = "`uses: venkymullapudi/keel@main` (or `keel test --ci`)"
 			}
 			out = append(out, Advice{CI, "Run only affected tests in CI",
-				"This pipeline runs the full suite on every change. " + how + " runs only the tests a change can affect, usually a fraction of the suite. `keel ci show " + sys + "` prints a ready-made config.", f, 50})
+				"This pipeline runs the full suite on every change. " + how + " runs only the tests a change can affect, usually a fraction of the suite. `keel ci show " + sys + "` prints a ready-made config.", f, 50, ""})
 		}
 		if sys != "github" {
 			continue
@@ -288,11 +295,11 @@ func ciAdvice(repo *gitx.Repo, files []string) []Advice {
 		usesSetup := regexp.MustCompile(`actions/setup-(node|python|go|java)`).MatchString(s)
 		if usesSetup && !strings.Contains(s, "cache") {
 			out = append(out, Advice{CI, "Cache dependencies in CI",
-				"setup-* actions support `cache:`; without it every run re-downloads dependencies (minutes and egress cost per run).", f, 35})
+				"setup-* actions support `cache:`; without it every run re-downloads dependencies (minutes and egress cost per run).", f, 35, ""})
 		}
 		if !strings.Contains(s, "concurrency:") && strings.Contains(s, "pull_request") {
 			out = append(out, Advice{Cost, "Cancel superseded CI runs",
-				"Add `concurrency: {group: ${{ github.ref }}, cancel-in-progress: true}` so pushing again cancels the stale run instead of paying for both.", f, 30})
+				"Add `concurrency: {group: ${{ github.ref }}, cancel-in-progress: true}` so pushing again cancels the stale run instead of paying for both.", f, 30, ""})
 		}
 	}
 	return out
@@ -311,11 +318,11 @@ func k8sAdvice(repo *gitx.Repo, files []string) []Advice {
 		}
 		if !strings.Contains(s, "resources:") {
 			out = append(out, Advice{Cost, "Set resource requests/limits",
-				"Deployment has no resource requests. The scheduler can't bin-pack pods, so clusters over-provision nodes. Set requests from observed p95 usage.", f, 45})
+				"Deployment has no resource requests. The scheduler can't bin-pack pods, so clusters over-provision nodes. Set requests from observed p95 usage.", f, 45, ""})
 		}
 		if m := regexp.MustCompile(`replicas:\s*(\d+)`).FindStringSubmatch(s); m != nil && atoi(m[1]) >= 4 && !strings.Contains(s, "HorizontalPodAutoscaler") {
 			out = append(out, Advice{Cost, "Autoscale instead of fixed replicas",
-				"Fixed replica count of " + m[1] + " pays for peak capacity all day. A HorizontalPodAutoscaler scales down off-peak.", f, 40})
+				"Fixed replica count of " + m[1] + " pays for peak capacity all day. A HorizontalPodAutoscaler scales down off-peak.", f, 40, ""})
 		}
 	}
 	return out

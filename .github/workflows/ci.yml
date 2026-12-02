@@ -17,3 +17,20 @@ jobs:
           cache: true
       - run: go vet ./...
       - run: go test -race ./...
+  lean:
+    # every module must compile on its own, and a lean build must explain what's missing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet -tags keel_lean ./...
+      - run: go test -tags keel_lean,keel_slack ./...
+      - name: each module alone
+        run: |
+          for id in $(go run ./cmd/keel-setup --list | awk 'NF>1 {print $1}'); do
+            tag="keel_$(echo "$id" | tr - _)"
+            echo "== $tag"; go vet -tags "keel_lean,$tag" ./...
+          done

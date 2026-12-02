@@ -11,6 +11,8 @@ import (
 	"github.com/venkymullapudi/keel/internal/ci"
 	"github.com/venkymullapudi/keel/internal/core"
 	"github.com/venkymullapudi/keel/internal/hosts"
+	"github.com/venkymullapudi/keel/internal/modules"
+	"github.com/venkymullapudi/keel/internal/setup"
 	t "github.com/venkymullapudi/keel/internal/term"
 )
 
@@ -144,7 +146,7 @@ func (a *App) cmdCI(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprint(a.Out, p.Template)
+		fmt.Fprint(a.Out, withTags(p.Template))
 		return nil
 	case "init":
 		p, err := pick()
@@ -154,13 +156,13 @@ func (a *App) cmdCI(args []string) error {
 		dst := filepath.Join(w.Repo.Dir, filepath.FromSlash(p.File))
 		if _, err := os.Stat(dst); err == nil && !*force {
 			fmt.Fprintf(a.Out, "%s %s already exists — merge this into it (or rerun with --force):\n\n", t.Yellow(t.Warn), p.File)
-			fmt.Fprint(a.Out, p.Template)
+			fmt.Fprint(a.Out, withTags(p.Template))
 			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(dst, []byte(p.Template), 0o644); err != nil {
+		if err := os.WriteFile(dst, []byte(withTags(p.Template)), 0o644); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.Out, "%s wrote %s for %s\n", t.Green(t.OK), p.File, p.Name)
@@ -233,6 +235,22 @@ func (a *App) cmdDoctor(args []string) error {
 	ok := func(label, msg string) { line(t.Green(t.OK), label, msg) }
 	warn := func(label, msg string) { line(t.Yellow(t.Warn), label, msg) }
 	info := func(label, msg string) { line(t.Dim(t.Dot), label, t.Dim(msg)) }
+
+	t.Header(a.Out, "Build")
+	if modules.Full() {
+		ok("modules", "full build (every integration)")
+	} else {
+		ok("modules", orNone(strings.Join(modules.Present(), ", ")))
+	}
+	var missing []string
+	for _, m := range modules.Catalog {
+		if setup.Detect(w.Repo.Dir)[m.ID] && !modules.Has(m.ID) {
+			missing = append(missing, m.Name)
+		}
+	}
+	if len(missing) > 0 {
+		warn("missing", "this repo uses "+strings.Join(missing, ", ")+" — run `keel setup` to rebuild with them")
+	}
 
 	t.Header(a.Out, "Version control")
 	if v, err := w.Repo.Run("version"); err == nil {
@@ -347,4 +365,21 @@ func usesKeel(root string, p *ci.Provider) bool {
 		}
 	}
 	return false
+}
+
+// withTags makes CI install the same lean module set as this binary.
+func withTags(tpl string) string {
+	tags := modules.CurrentTags()
+	if tags == "" {
+		return tpl
+	}
+	tpl = strings.ReplaceAll(tpl, "go install github.com/venkymullapudi/keel", "go install -tags "+tags+" github.com/venkymullapudi/keel")
+	return strings.ReplaceAll(tpl, "uses: venkymullapudi/keel@main\n        with: { command:", "uses: venkymullapudi/keel@main\n        with: { tags: "+tags+", command:")
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "core only"
+	}
+	return s
 }

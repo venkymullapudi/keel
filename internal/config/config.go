@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/venkymullapudi/keel/internal/ai"
 	"github.com/venkymullapudi/keel/internal/deploy"
+	"github.com/venkymullapudi/keel/internal/notify"
 )
 
 // Path is the repo-relative config file.
@@ -33,6 +35,18 @@ type Config struct {
 		Token    string `json:"token,omitempty"`    // literal or secret ref (op://, vault://, env://, …)
 		Remote   string `json:"remote,omitempty"`   // git remote name, default origin
 	} `json:"host"`
+
+	// AI is the optional Claude integration (off unless enabled).
+	AI ai.Config `json:"ai"`
+
+	// Advise controls automatic advice.
+	Advise struct {
+		Auto     *bool  `json:"auto,omitempty"`     // default true: run in the background after commits
+		Interval string `json:"interval,omitempty"` // minimum time between automatic runs, default 24h
+	} `json:"advise"`
+
+	// Notify lists chat destinations for advice, rollouts and conflicts.
+	Notify []notify.Target `json:"notify,omitempty"`
 
 	Ship struct {
 		Deploy   string            `json:"deploy,omitempty"`   // run per stage, env KEEL_PERCENT

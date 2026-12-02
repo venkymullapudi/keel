@@ -1,3 +1,5 @@
+//go:build !keel_lean
+
 package hosts_test
 
 import (

@@ -18,13 +18,18 @@ import (
 	"time"
 
 	"github.com/venkymullapudi/keel/internal/advise"
+	"github.com/venkymullapudi/keel/internal/ai"
+	"github.com/venkymullapudi/keel/internal/auto"
 	"github.com/venkymullapudi/keel/internal/config"
 	"github.com/venkymullapudi/keel/internal/core"
 	"github.com/venkymullapudi/keel/internal/deploy"
 	"github.com/venkymullapudi/keel/internal/gitx"
 	"github.com/venkymullapudi/keel/internal/impact"
 	"github.com/venkymullapudi/keel/internal/intent"
+	"github.com/venkymullapudi/keel/internal/modules"
+	"github.com/venkymullapudi/keel/internal/notify"
 	"github.com/venkymullapudi/keel/internal/radar"
+	"github.com/venkymullapudi/keel/internal/setup"
 	"github.com/venkymullapudi/keel/internal/ship"
 	t "github.com/venkymullapudi/keel/internal/term"
 	"github.com/venkymullapudi/keel/internal/ui"
@@ -72,7 +77,9 @@ func commands() []command {
 		{"sync", "", "fetch teammates' branches and prompt notes", (*App).cmdSync},
 		{"ui", "", "open the local dashboard", (*App).cmdUI},
 		{"hook", "<name>", "git hook entry point (installed by init)", (*App).cmdHook},
-		{"version", "", "print version", func(a *App, _ []string) error { fmt.Fprintln(a.Out, "keel", Version); return nil }},
+		{"setup", "", "choose integrations and rebuild keel with only those", (*App).cmdSetup},
+		{"auto", "", "", (*App).cmdAuto}, // background job started by git hooks
+		{"version", "", "print version and the modules in this build", (*App).cmdVersion},
 	}
 }
 
@@ -99,7 +106,7 @@ func (a *App) usage() {
 	fmt.Fprintln(a.Out, "Git tracks what changed. Keel tracks why, who else is in there, what to test and how to ship.")
 	fmt.Fprintln(a.Out)
 	for _, c := range commands() {
-		if c.name == "hook" {
+		if c.name == "hook" || c.name == "auto" {
 			continue
 		}
 		fmt.Fprintf(a.Out, "  %s %s %s\n", t.Pad(c.name, 8), t.Dim(t.Pad(c.args, 20)), c.help)
@@ -425,6 +432,9 @@ func (a *App) cmdCommit(args []string) error {
 			return err
 		}
 	}
+	if auto.Enabled(w) {
+		detach(w.Repo.Dir, "auto") // keel commit skips git's hooks, so start the job here
+	}
 	subj, _ := w.Repo.Run("log", "-1", "--format=%h %s")
 	fmt.Fprintf(a.Out, "%s %s\n", t.Green(t.OK), subj)
 	if act != nil {
@@ -462,6 +472,9 @@ func (a *App) cmdHook(args []string) error {
 			return os.WriteFile(args[1], []byte(out+"\n"), 0o644)
 		}
 	case "post-commit":
+		if auto.Enabled(w) {
+			detach(w.Repo.Dir, "auto") // advice + conflict alerts, in the background
+		}
 		p := os.Getenv("KEEL_PROMPT")
 		if act == nil && p == "" {
 			return nil
@@ -539,6 +552,7 @@ func (a *App) cmdRadar(args []string) error {
 	asJSON := fs.Bool("json", false, "JSON output")
 	fetch := fs.Bool("fetch", false, "git fetch first")
 	strict := fs.Bool("strict", false, "exit 1 on conflicts (for CI and hooks)")
+	notifyNew := fs.Bool("notify", false, "post conflicts not posted before to the chat targets in config")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -574,6 +588,18 @@ func (a *App) cmdRadar(args []string) error {
 				}
 				fmt.Fprintf(a.Out, "  %s %s %s\n", t.Pad(st.Ref, 26), t.Pad(t.Trunc(title, 38), 38), t.Dim(fmt.Sprintf("%s · %s · %s", st.Author, plural(st.Files, "file"), st.When)))
 			}
+		}
+	}
+	if *notifyNew && len(w.Config.Notify) > 0 {
+		r := &auto.Runner{W: w}
+		st := r.LoadState()
+		n, errs := r.NotifyConflicts(context.Background(), st)
+		_ = r.SaveState(st)
+		for _, e := range errs {
+			fmt.Fprintf(a.Err, "%s notify: %v\n", t.Yellow(t.Warn), e)
+		}
+		if n > 0 && !*asJSON {
+			fmt.Fprintf(a.Out, "\n%s posted %s\n", t.Green(t.OK), t.Plural(n, "new conflict"))
 		}
 	}
 	if *strict && rep.Worst() == radar.Conflict {
@@ -770,13 +796,41 @@ func (a *App) cmdShip(args []string) error {
 	if *scale < 1 {
 		poll = time.Duration(float64(poll) * *scale)
 	}
-	err = ship.Execute(ctx, plan, target, approve, poll, func(e ship.Event) {
+	title := s.Branch
+	if s.Active != nil {
+		title = s.Active.Title
+	}
+	head, _ := w.Repo.Run("rev-parse", "--short", "HEAD")
+	rec := auto.ShipRecord{Time: time.Now().UTC().Truncate(time.Second), Branch: s.Branch, Head: head,
+		Risk: plan.Risk.Score, Tier: plan.Risk.Tier, Driver: desc}
+	if s.Active != nil {
+		rec.Intent = s.Active.ID
+	}
+	tell := func(ev notify.Event) {
+		if len(w.Config.Notify) == 0 {
+			return
+		}
+		ev.Repo, ev.Branch = auto.RepoName(w), s.Branch
+		for _, e := range notify.Send(ctx, w.Config.Notify, w.Secrets, ev) {
+			fmt.Fprintf(a.Err, "  %s notify: %v\n", t.Yellow(t.Warn), e)
+		}
+	}
+	tell(notify.Event{Kind: notify.Ship, Severity: notify.Info,
+		Title: fmt.Sprintf("Rolling out “%s” — risk %d (%s)", title, plan.Risk.Score, plan.Risk.Tier),
+		Text:  fmt.Sprintf("%s via %s", planText(plan), desc)})
+	var lastErr string
+	err = ship.Execute(ctx, plan, target, func(st ship.Stage) bool {
+		tell(notify.Event{Kind: notify.Gate, Severity: notify.Warn, Title: fmt.Sprintf("“%s” is waiting for approval to go to %d%%", title, st.Percent)})
+		return approve(st)
+	}, poll, func(e ship.Event) {
 		switch e.Kind {
 		case "deploy":
+			rec.Reached = e.Percent
 			fmt.Fprintf(a.Out, "  %s %s\n", t.Cyan("▸"), e.Msg)
 		case "healthy":
 			fmt.Fprintf(a.Out, "  %s %s\n", t.Green(t.OK), e.Msg)
 		case "unhealthy":
+			lastErr = e.Msg
 			fmt.Fprintf(a.Out, "  %s unhealthy: %s\n", t.Red(t.Bad), e.Msg)
 		case "rollback":
 			fmt.Fprintf(a.Out, "  %s %s\n", t.Yellow("↺"), e.Msg)
@@ -785,15 +839,63 @@ func (a *App) cmdShip(args []string) error {
 		}
 	})
 	if err != nil {
+		rec.Result, rec.Error = "stopped", err.Error()
+		if lastErr != "" {
+			rec.Result, rec.Error = "rolled_back", lastErr
+		}
 		fmt.Fprintf(a.Out, "\n%s %v\n", t.Red(t.Bad), err)
+		if rec.Result == "rolled_back" {
+			var factors []string
+			for _, f := range plan.Risk.Factors {
+				factors = append(factors, fmt.Sprintf("%s (+%d): %s", f.Name, f.Points, f.Detail))
+			}
+			intentTitle, intentPrompt := "", ""
+			if s.Active != nil {
+				intentTitle, intentPrompt = s.Active.Title, s.Active.Prompt
+			}
+			if w.Config.AI.Enabled {
+				fmt.Fprintf(a.Err, "%s\n", t.Dim("asking "+orModel(w.Config.AI.Model)+" what went wrong…"))
+			}
+			if why, xerr := auto.Explain(ctx, w, rec, factors, s.Changes, intentTitle, intentPrompt); xerr != nil {
+				fmt.Fprintf(a.Err, "%s AI explanation unavailable: %v\n", t.Yellow(t.Warn), xerr)
+			} else if why != "" {
+				rec.Explanation = why
+				t.Header(a.Out, "Likely cause "+t.Dim("(AI)"))
+				for _, l := range t.Wrap(why, 84) {
+					fmt.Fprintf(a.Out, "  %s\n", l)
+				}
+			}
+			ev := notify.Event{Kind: notify.Rollback, Severity: notify.Error,
+				Title: fmt.Sprintf("Rollout of “%s” rolled back at %d%%", title, rec.Reached), Text: lastErr}
+			if rec.Explanation != "" {
+				ev.Items = []notify.Item{{Title: "Likely cause", Detail: rec.Explanation, Tag: "AI"}}
+			}
+			tell(ev)
+		}
+		_ = auto.AppendShip(w, rec)
 		return ExitError{1}
 	}
+	rec.Result = "done"
+	_ = auto.AppendShip(w, rec)
+	tell(notify.Event{Kind: notify.Ship, Severity: notify.Good, Title: fmt.Sprintf("“%s” is fully rolled out", title)})
 	if s.Active != nil {
 		s.Active.Status = intent.Shipped
 		_ = w.Store.Save(s.Active)
 		_ = w.Store.SetActive("")
 	}
 	return nil
+}
+
+func planText(p ship.Plan) string {
+	var parts []string
+	for _, s := range p.Stages {
+		x := fmt.Sprintf("%d%%", s.Percent)
+		if s.Gate {
+			x = "⏸ " + x
+		}
+		parts = append(parts, x)
+	}
+	return strings.Join(parts, " → ")
 }
 
 func printPlan(w io.Writer, p ship.Plan) {
@@ -837,7 +939,9 @@ func short(d time.Duration) string {
 func (a *App) cmdAdvise(args []string) error {
 	fs := a.flags("advise")
 	asJSON := fs.Bool("json", false, "JSON output")
-	n := fs.Int("commits", 500, "history depth to analyse")
+	notifyNew := fs.Bool("notify", false, "post suggestions not posted before to the chat targets in config")
+	background := fs.Bool("auto", false, "run as the automatic background job (throttled; what git hooks call)")
+	noAI := fs.Bool("no-ai", false, "rules only, even if AI is enabled")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -845,19 +949,58 @@ func (a *App) cmdAdvise(args []string) error {
 	if err != nil {
 		return err
 	}
-	adv, err := advise.Run(w.Repo, advise.Options{Commits: *n})
+	ctx := context.Background()
+	r := &auto.Runner{W: w}
+	if *background {
+		return a.runAuto(w, false)
+	}
+	if *noAI {
+		w.Config.AI.Enabled = false
+	}
+	if w.Config.AI.Enabled && !*asJSON {
+		fmt.Fprintf(a.Err, "%s\n", t.Dim("asking "+orModel(w.Config.AI.Model)+" for suggestions…"))
+	}
+	res, err := r.Advise(ctx)
 	if err != nil {
 		return err
 	}
+	if *notifyNew {
+		if len(w.Config.Notify) == 0 {
+			return fmt.Errorf("no chat targets: add \"notify\": [{\"type\": \"slack\", \"url\": \"…\"}] to %s", config.Path)
+		}
+		s := r.LoadState()
+		n, errs := r.NotifyNew(ctx, s, res.Advice)
+		_ = r.SaveState(s)
+		for _, e := range errs {
+			fmt.Fprintf(a.Err, "%s %v\n", t.Yellow(t.Warn), e)
+		}
+		defer fmt.Fprintf(a.Out, "%s posted %s\n", t.Green(t.OK), t.Plural(n, "new suggestion"))
+	}
 	if *asJSON {
-		return a.json(adv)
+		return a.json(res.Advice)
 	}
+	if res.AIError != nil {
+		fmt.Fprintf(a.Err, "%s AI advice unavailable: %v %s\n", t.Yellow(t.Warn), res.AIError, t.Dim("(rule-based advice below)"))
+	}
+	printAdvice(a.Out, res.Advice)
+	return nil
+}
+
+func orModel(m string) string {
+	if m == "" {
+		return ai.DefaultModel
+	}
+	return m
+}
+
+func printAdvice(out io.Writer, adv []advise.Advice) {
 	if len(adv) == 0 {
-		fmt.Fprintf(a.Out, "%s nothing to suggest — nice and tidy\n", t.Green(t.OK))
-		return nil
+		fmt.Fprintf(out, "%s nothing to suggest — nice and tidy\n", t.Green(t.OK))
+		return
 	}
-	icon := map[string]string{advise.Architecture: t.Blue("◇"), advise.Cost: t.Green("$"), advise.CI: t.Yellow("⚡")}
-	for _, k := range []string{advise.Cost, advise.CI, advise.Architecture} {
+	icon := map[string]string{advise.Release: t.Cyan("▲"), advise.Architecture: t.Blue("◇"), advise.Cost: t.Green("$"), advise.CI: t.Yellow("⚡")}
+	names := map[string]string{advise.Release: "Release", advise.Cost: "Cost", advise.CI: "CI", advise.Architecture: "Architecture"}
+	for _, k := range []string{advise.Release, advise.Cost, advise.CI, advise.Architecture} {
 		var group []advise.Advice
 		for _, x := range adv {
 			if x.Kind == k {
@@ -867,16 +1010,63 @@ func (a *App) cmdAdvise(args []string) error {
 		if len(group) == 0 {
 			continue
 		}
-		t.Header(a.Out, map[string]string{advise.Cost: "Cost", advise.CI: "CI", advise.Architecture: "Architecture"}[k])
+		t.Header(out, names[k])
 		for _, x := range group {
-			fmt.Fprintf(a.Out, "  %s %s %s\n", icon[k], t.Bold(x.Title), t.Dim(x.Path))
+			tag := ""
+			if x.Source == "ai" {
+				tag = t.Cyan(" AI")
+			}
+			fmt.Fprintf(out, "  %s %s%s %s\n", icon[k], t.Bold(x.Title), tag, t.Dim(x.Path))
 			for _, l := range t.Wrap(x.Detail, 84) {
-				fmt.Fprintf(a.Out, "    %s\n", t.Dim(l))
+				fmt.Fprintf(out, "    %s\n", t.Dim(l))
 			}
 		}
 	}
-	fmt.Fprintln(a.Out)
-	return nil
+	fmt.Fprintln(out)
+}
+
+// runAuto is the background job: new conflicts every time, advice when due.
+func (a *App) runAuto(w *core.Workspace, force bool) error {
+	if !force && !auto.Enabled(w) {
+		return nil
+	}
+	lock := filepath.Join(w.Repo.GitDir(), "keel", "auto.lock")
+	_ = os.MkdirAll(filepath.Dir(lock), 0o755)
+	f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if st, serr := os.Stat(lock); serr == nil && time.Since(st.ModTime()) > 15*time.Minute {
+			_ = os.Remove(lock) // stale lock from a crashed run
+		}
+		return nil // another run is in progress
+	}
+	f.Close()
+	defer os.Remove(lock)
+	msg, err := (&auto.Runner{W: w}).Run(context.Background(), force)
+	logf, lerr := os.OpenFile(filepath.Join(w.Repo.GitDir(), "keel", "auto.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if lerr == nil {
+		defer logf.Close()
+		stamp := time.Now().UTC().Format(time.RFC3339)
+		if msg != "" {
+			fmt.Fprintf(logf, "%s %s\n", stamp, strings.ReplaceAll(msg, "\n", "\n"+stamp+" "))
+		}
+		if err != nil {
+			fmt.Fprintf(logf, "%s error: %v\n", stamp, err)
+		}
+	}
+	return err
+}
+
+func (a *App) cmdAuto(args []string) error {
+	fs := a.flags("auto")
+	force := fs.Bool("now", false, "run advice now even if not due")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	w, err := a.ws()
+	if err != nil {
+		return err
+	}
+	return a.runAuto(w, *force)
 }
 
 // ---- why / log ---------------------------------------------------------------
@@ -1076,3 +1266,23 @@ func (a *App) cmdUI(args []string) error {
 }
 
 func plural(n int, word string) string { return t.Plural(n, word) }
+
+func (a *App) cmdVersion(args []string) error {
+	fmt.Fprintln(a.Out, "keel", Version)
+	if modules.Full() {
+		fmt.Fprintf(a.Out, "%s\n", t.Dim("full build: every integration included"))
+		return nil
+	}
+	present := modules.Present()
+	if len(present) == 0 {
+		fmt.Fprintf(a.Out, "%s\n", t.Dim("lean build: core only"))
+	} else {
+		fmt.Fprintf(a.Out, "%s %s\n", t.Dim("lean build with:"), strings.Join(present, ", "))
+	}
+	fmt.Fprintf(a.Out, "%s %s\n", t.Dim("build tags:"), modules.CurrentTags())
+	return nil
+}
+
+func (a *App) cmdSetup(args []string) error {
+	return setup.Main("keel setup", args, a.In, a.Out, a.Err)
+}

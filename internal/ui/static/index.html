@@ -71,6 +71,7 @@ header{display:flex;align-items:center;gap:14px;margin-bottom:22px}
 .tests div{display:flex;justify-content:space-between;gap:12px;padding:3px 0}
 .tests span:last-child{color:var(--muted);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cmd{font-family:var(--mono);font-size:12px;background:var(--soft);border-radius:8px;padding:8px 10px;margin-top:10px;color:var(--muted);overflow-x:auto;white-space:nowrap}
+.ai{font-size:10.5px;font-weight:600;color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--faint));border-radius:5px;padding:0 5px;margin-left:4px;vertical-align:1px}
 .adv .k{font-size:15px;width:18px;text-align:center}
 .timeline{margin-top:16px}
 .commit{display:grid;grid-template-columns:70px 1fr;gap:12px;padding:10px 0;border-top:1px solid var(--faint)}
@@ -114,7 +115,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const who = a => String(a||"").split(" <")[0];
 const dur = ns => { const s = ns/1e9; if (s >= 3600 && s % 3600 === 0) return (s/3600)+"h"; if (s >= 60) return Math.round(s/60)+"m"; if (s >= 1) return Math.round(s)+"s"; return s ? "<1s" : ""; };
 const tierColor = t => ({low:"var(--ok)",medium:"var(--warn)",high:"var(--bad)"}[t]);
-const icons = {cost:"$", ci:"⚡", architecture:"◇"};
+const icons = {cost:"$", ci:"⚡", architecture:"◇", release:"▲"};
 let last = 0;
 
 function render(s){
@@ -172,7 +173,7 @@ function render(s){
   $("adviceN").textContent = adv.length ? `${adv.length} suggestion${adv.length===1?"":"s"}` : "";
   $("advice").innerHTML = adv.length ? adv.slice(0,5).map(x=>`
     <div class="row adv"><span class="k">${icons[x.kind]||"·"}</span>
-      <div><div style="font-weight:600">${esc(x.title)}</div><div class="sub">${esc(x.detail)}</div></div></div>`).join("")
+      <div><div style="font-weight:600">${esc(x.title)}${x.source==="ai" ? ' <span class="ai">AI</span>' : ""}</div><div class="sub">${esc(x.detail)}</div></div></div>`).join("")
     : `<div class="ok">✓ Nothing to suggest</div>`;
 
   const log = s.log || [];

@@ -1,3 +1,5 @@
+//go:build !keel_lean
+
 package secrets_test
 
 import (

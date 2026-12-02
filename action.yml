@@ -10,6 +10,9 @@ inputs:
   base:
     description: Integration branch to diff against (default: the PR base, else auto)
     default: ""
+  tags:
+    description: Build tags for a lean keel build (what `keel setup` printed); empty = full build
+    default: ""
 runs:
   using: composite
   steps:
@@ -19,7 +22,9 @@ runs:
         cache: false
     - name: Install keel
       shell: bash
-      run: cd "${{ github.action_path }}" && go build -o "$RUNNER_TEMP/keel" ./cmd/keel
+      env:
+        TAGS: ${{ inputs.tags }}
+      run: cd "${{ github.action_path }}" && go build -tags "$TAGS" -o "$RUNNER_TEMP/keel" ./cmd/keel
     - name: keel ${{ inputs.command }}
       shell: bash
       env:

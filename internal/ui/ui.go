@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/venkymullapudi/keel/internal/advise"
+	"github.com/venkymullapudi/keel/internal/ai"
+	"github.com/venkymullapudi/keel/internal/auto"
 	"github.com/venkymullapudi/keel/internal/core"
 )
 
@@ -37,6 +39,16 @@ func (c *adviceCache) get(w *core.Workspace) ([]advise.Advice, error) {
 	v, err := advise.Run(w.Repo, advise.Options{})
 	if err != nil {
 		return nil, err
+	}
+	// AI suggestions come from the last automatic run (never fetched per poll)
+	if cached := auto.LoadCache(w); cached != nil {
+		var sugg []ai.Suggestion
+		for _, a := range cached.Advice {
+			if a.Source == "ai" {
+				sugg = append(sugg, ai.Suggestion{Kind: a.Kind, Title: a.Title, Detail: a.Detail, Path: a.Path, Impact: impact(a.Weight)})
+			}
+		}
+		v = auto.Merge(v, sugg)
 	}
 	if v == nil {
 		v = []advise.Advice{}
@@ -71,4 +83,14 @@ func Handler(w *core.Workspace) http.Handler {
 func Serve(addr string, w *core.Workspace) error {
 	srv := &http.Server{Addr: addr, Handler: Handler(w), ReadHeaderTimeout: 5 * time.Second}
 	return srv.ListenAndServe()
+}
+
+func impact(weight int) string {
+	switch {
+	case weight >= 50:
+		return "high"
+	case weight >= 35:
+		return "medium"
+	}
+	return "low"
 }
