@@ -91,3 +91,46 @@ func itoa(i int) string {
 	}
 	return string(d)
 }
+
+// FakeCLI installs an executable shell script called name in a temp bin dir,
+// prepends that dir to PATH for the test, and returns a path to a log file
+// that records each invocation's arguments (one line per call).
+func FakeCLI(t testing.TB, name, script string) string {
+	t.Helper()
+	bin := filepath.Join(os.TempDir(), "keel-fakes-"+sanitize(t.Name()))
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(bin) })
+	log := filepath.Join(bin, name+".log")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shq(log) + "\n" + script + "\n"
+	if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(os.Getenv("PATH"), bin+string(os.PathListSeparator)) {
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	return log
+}
+
+// ReadLog returns the recorded invocations of a fake CLI.
+func ReadLog(t testing.TB, log string) []string {
+	t.Helper()
+	b, _ := os.ReadFile(log)
+	s := strings.TrimRight(string(b), "\n")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "\n")
+}
+
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == ' ' {
+			return '_'
+		}
+		return r
+	}, s)
+}
+
+func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

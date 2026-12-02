@@ -3,6 +3,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,6 +20,7 @@ import (
 	"github.com/venkymullapudi/keel/internal/advise"
 	"github.com/venkymullapudi/keel/internal/config"
 	"github.com/venkymullapudi/keel/internal/core"
+	"github.com/venkymullapudi/keel/internal/deploy"
 	"github.com/venkymullapudi/keel/internal/gitx"
 	"github.com/venkymullapudi/keel/internal/impact"
 	"github.com/venkymullapudi/keel/internal/intent"
@@ -58,7 +60,10 @@ func commands() []command {
 		{"radar", "", "who else is touching the files you're touching", (*App).cmdRadar},
 		{"test", "", "run only the tests your change can affect", (*App).cmdTest},
 		{"ship", "", "score risk and run a staggered rollout", (*App).cmdShip},
-		{"pr", "", "write a PR description: intent, prompts, radar, tests, risk", (*App).cmdPR},
+		{"pr", "[--open]", "write (or open) a PR/MR: intent, prompts, radar, tests, risk", (*App).cmdPR},
+		{"ci", "[init|show|list]", "set up keel in your CI (8 systems)", (*App).cmdCI},
+		{"secret", "[list|get]", "check secret references (Vault, 1Password, AWS, GCP, Azure, …)", (*App).cmdSecret},
+		{"doctor", "", "check host, CI, delivery and secret integrations", (*App).cmdDoctor},
 		{"advise", "", "architecture and cost suggestions from history", (*App).cmdAdvise},
 		{"why", "<file[:line]|sha>", "show the intent and prompt behind code", (*App).cmdWhy},
 		{"log", "", "history with intents and prompts", (*App).cmdLog},
@@ -733,18 +738,25 @@ func (a *App) cmdShip(args []string) error {
 		return a.json(plan)
 	}
 	printPlan(a.Out, plan)
+	sc := w.Config.Ship
+	configured := sc.Deploy != "" || sc.Driver != nil
 	if !*exe {
-		if w.Config.Ship.Deploy == "" {
-			fmt.Fprintf(a.Out, "\n  %s set ship.deploy in %s, then run %s\n", t.Dim("→"), config.Path, t.Cyan("keel ship --exec"))
+		if !configured {
+			fmt.Fprintf(a.Out, "\n  %s set ship.driver or ship.deploy in %s, then run %s\n", t.Dim("→"), config.Path, t.Cyan("keel ship --exec"))
 		} else {
 			fmt.Fprintf(a.Out, "\n  %s run %s to roll out\n", t.Dim("→"), t.Cyan("keel ship --exec"))
 		}
 		return nil
 	}
-	if w.Config.Ship.Deploy == "" {
-		return fmt.Errorf("no ship.deploy command in %s", config.Path)
+	ctx := context.Background()
+	target, desc, err := deploy.Build(ctx, deploy.Config{
+		Deploy: sc.Deploy, Health: sc.Health, Rollback: sc.Rollback,
+		Driver: sc.Driver, Checks: sc.Checks, Env: sc.Env, Dir: w.Repo.Dir,
+	}, w.Secrets)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintln(a.Out)
+	fmt.Fprintf(a.Out, "\n  %s %s\n", t.Dim("via"), desc)
 	rd := bufio.NewReader(a.In)
 	approve := func(st ship.Stage) bool {
 		if *yes {
@@ -754,12 +766,11 @@ func (a *App) cmdShip(args []string) error {
 		line, _ := rd.ReadString('\n')
 		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "y")
 	}
-	h := ship.Hooks{Deploy: w.Config.Ship.Deploy, Health: w.Config.Ship.Health, Rollback: w.Config.Ship.Rollback}
 	poll := 10 * time.Second
 	if *scale < 1 {
 		poll = time.Duration(float64(poll) * *scale)
 	}
-	err = ship.Execute(plan, h, w.Repo.Dir, approve, poll, func(e ship.Event) {
+	err = ship.Execute(ctx, plan, target, approve, poll, func(e ship.Event) {
 		switch e.Kind {
 		case "deploy":
 			fmt.Fprintf(a.Out, "  %s %s\n", t.Cyan("▸"), e.Msg)

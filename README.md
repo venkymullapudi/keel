@@ -20,7 +20,9 @@ private context. Git sees none of that. You find out two agents rewrote the same
 turns red, CI runs the whole suite for a one-line change, and nobody can answer *"what was this code
 supposed to do?"* six weeks later.
 
-Keel is a single binary that sits on top of git (no migration, works with GitHub today) and adds:
+Keel is a single binary that sits on top of git (no migration) and plugs into the tools you
+already run — GitHub, GitLab, Bitbucket, Azure DevOps, Gitea; eight CI systems; Istio, Argo Rollouts,
+Cloud Run, Lambda, LaunchDarkly, Unleash; Vault, 1Password and every major cloud secret manager. It adds:
 
 | | |
 |---|---|
@@ -29,6 +31,7 @@ Keel is a single binary that sits on top of git (no migration, works with GitHub
 | 🎯 **Test impact** | Runs only the tests a change can reach. Exact for Go (import graph), heuristic for JS/TS, Python, Ruby. |
 | 🚦 **Staggered ship** | Scores risk 0–100 and turns it into a canary rollout: low risk goes 25% → 100%, high risk bakes at 1% and waits for a human. Auto-rollback on failed health checks. |
 | 💡 **Advise** | Hotspots, hidden coupling, Docker/CI/Kubernetes cost leaks — from your own history and config. |
+| 🔌 **Integrations** | Opens PRs/MRs on 5 hosts, drops into 8 CI systems, drives 7 delivery systems, reads secrets from 11 backends. |
 | 🖥 **Dashboard** | `keel ui` — one clean page with all of the above, live. |
 
 ## Install
@@ -120,20 +123,101 @@ Nothing proprietary: it's all plain git objects.
 keel ui                 # http://127.0.0.1:7878
 ```
 
-## GitHub Action
+## Integrations
+
+<img src="docs/integrations.gif" alt="keel doctor shows host, CI, delivery driver and secret backends; keel ci init writes a GitLab pipeline" width="820">
+
+`keel doctor` shows what Keel detected and what's missing. Everything below is built in — no plugins
+to install. Keel talks to vendor CLIs you're already logged in to, or to their HTTP APIs.
+
+### Git hosting — `keel pr --open`
+
+| Host | Detected from | Token (first found) |
+|---|---|---|
+| GitHub / GitHub Enterprise | `github.com`, `github.*` | `host.token`, `$GITHUB_TOKEN`, `$GH_TOKEN` |
+| GitLab / self-managed | `gitlab.com`, `gitlab.*` | `host.token`, `$GITLAB_TOKEN` |
+| Bitbucket Cloud | `bitbucket.org` | `host.token`, `$BITBUCKET_TOKEN` (access token or `user:app-password`) |
+| Azure DevOps | `dev.azure.com`, `*.visualstudio.com` | `host.token`, `$AZURE_DEVOPS_EXT_PAT`, `$SYSTEM_ACCESSTOKEN` |
+| Gitea / Forgejo / Codeberg | `codeberg.org`, `gitea.*`, `forgejo.*` | `host.token`, `$GITEA_TOKEN` |
+
+```bash
+keel pr --open            # opens a PR/MR whose description is the intent, prompts, radar, tests and risk
+keel pr --open --draft
+```
+
+Self-hosted somewhere else? Set `"host": {"provider": "gitlab", "api": "https://git.acme.dev/api/v4"}`.
+
+### CI — `keel ci init`
+
+```bash
+keel ci list              # which CI systems Keel sees here
+keel ci init gitlab       # writes a pipeline that runs keel radar --strict + keel test --ci
+keel ci show jenkins      # print the snippet instead
+```
+
+GitHub Actions · GitLab CI · CircleCI · Jenkins · Buildkite · Azure Pipelines · Bitbucket Pipelines ·
+Drone / Woodpecker. Inside any of them `keel test --ci` finds the PR/MR target branch on its own
+(`GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `CHANGE_TARGET`, …; `KEEL_BASE` overrides).
+
+GitHub Actions users can also use the action directly:
 
 ```yaml
-# .github/workflows/ci.yml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }      # keel needs history to diff against the base
-      - uses: actions/setup-go@v5     # plus whatever your tests need
       - uses: venkymullapudi/keel@main
         with: { command: test }       # test | radar | pr (pr writes to the job summary)
 ```
+
+### Delivery — `keel ship --exec`
+
+Keel decides *how far and how fast* (risk-scored stages, bake times, manual gates); a driver moves
+the traffic and checks decide whether each stage is healthy. A failed check rolls back automatically.
+
+| Driver | Moves traffic with | Needs |
+|---|---|---|
+| `istio` | VirtualService route weights | `kubectl` |
+| `argo-rollouts` | `promote` per stage, `abort` on failure | `kubectl` + Argo Rollouts plugin |
+| `cloudrun` | revision traffic split | `gcloud` |
+| `lambda` | alias weighted routing | `aws` |
+| `launchdarkly` | flag percentage rollout | API token |
+| `unleash` | gradual-rollout strategy | API token |
+| `exec` | your own scripts (`$KEEL_PERCENT`) — Spinnaker, Argo CD, Flux, Helm, Nomad, … | anything |
+
+| Check | Unhealthy when |
+|---|---|
+| `prometheus` | an instant query is above `max` / below `min` (`{{percent}}` is substituted) |
+| `http` | non-2xx/3xx, wrong `status`, or body lacks `contains` |
+| `exec` | the command exits non-zero |
+
+### Secrets
+
+Any config value can be a secret reference instead of a literal. Keel resolves it at the moment it's
+needed, keeps it in memory only, and masks it in every error message.
+
+| Backend | Reference | Uses |
+|---|---|---|
+| HashiCorp Vault | `vault://secret/data/app#key` (KV v1 & v2, namespaces) | `$VAULT_ADDR` + `$VAULT_TOKEN` / `~/.vault-token` |
+| 1Password | `op://vault/item/field` | `op` |
+| AWS Secrets Manager | `aws-sm://secret-id#json.key` | `aws` |
+| AWS SSM Parameter Store | `aws-ssm:///path/to/param` | `aws` |
+| Google Secret Manager | `gcp-sm://project/secret[/version]` | `gcloud` |
+| Azure Key Vault | `azure-kv://vault/secret` | `az` |
+| Doppler | `doppler://project/config/NAME` | `doppler` |
+| Bitwarden Secrets Manager | `bws://secret-id` | `bws` |
+| Kubernetes Secret | `k8s://namespace/secret#key` | `kubectl` |
+| Environment / file | `env://VAR`, `file://path#json.key` | — |
+
+```bash
+keel secret list                              # formats + which backends are ready
+keel secret get op://Eng/GitHub/keel-token    # check a reference (masked; --reveal to print)
+```
+
+### Not supported
+
+Keel's core (intents in the branch, prompts in git notes, `git merge-tree` conflict detection) is
+built on git, so Mercurial, Subversion and Perforce aren't supported. Teams on those usually mirror
+to git (`git-p4`, `git-svn`, `git-cinnabar`), which works with Keel.
+
 
 ## For agents
 
@@ -149,23 +233,30 @@ KEEL_PROMPT="<step prompt>" git commit -am "<msg>"
 
 ## Configuration
 
-`.keel/config.json` (created by `keel init`, all fields optional):
+`.keel/config.json` (created by `keel init`, all fields optional). Every value can be a secret reference.
 
 ```json
 {
   "base": "main",
-  "test": {
-    "command": "pytest {files}",
-    "all": "pytest"
-  },
+  "test": { "command": "pytest {files}", "all": "pytest" },
+  "host": { "token": "op://Engineering/GitHub/keel-token" },
   "ship": {
-    "deploy":   "./deploy.sh --canary $KEEL_PERCENT",
-    "health":   "curl -fsS https://myapp/health",
-    "rollback": "./deploy.sh --canary 0",
+    "driver": { "type": "istio", "with": { "namespace": "prod", "virtualservice": "shop" } },
+    "checks": [
+      { "type": "prometheus", "with": {
+          "url": "https://prometheus.internal",
+          "query": "sum(rate(http_requests_total{version=\"canary\",code=~\"5..\"}[5m]))",
+          "max": "0.01",
+          "bearer": "vault://secret/data/prometheus#token" } },
+      { "type": "http", "with": { "url": "https://shop.example.com/healthz" } }
+    ],
+    "env": { "DEPLOY_KEY": "aws-sm://prod/deploy#key" },
     "critical": ["pricing/", "ledger"]
   }
 }
 ```
+
+Plain shell hooks still work: `"ship": {"deploy": "./deploy.sh $KEEL_PERCENT", "health": "…", "rollback": "…"}`.
 
 ## How it's stored
 
@@ -186,7 +277,10 @@ commit    commit, linking the change to its intent and prompt
 radar     who else is touching the files you're touching
 test      run only the tests your change can affect
 ship      score risk and run a staggered rollout
-pr        write a PR description: intent, prompts, radar, tests, risk
+pr        write (or --open) a PR/MR: intent, prompts, radar, tests, risk
+ci        set up keel in your CI (8 systems)
+secret    check secret references (Vault, 1Password, AWS, GCP, Azure, …)
+doctor    check host, CI, delivery and secret integrations
 advise    architecture and cost suggestions from history
 why       show the intent and prompt behind code
 log       history with intents and prompts

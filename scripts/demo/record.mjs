@@ -46,6 +46,10 @@ const scenes = {
   advise: [
     { cmd: "keel advise" },
   ],
+  integrations: [
+    { cmd: "keel doctor" },
+    { cmd: "keel ci init gitlab" },
+  ],
 };
 
 function sh(cmd, cwd) {

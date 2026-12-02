@@ -98,6 +98,22 @@ jobs:
 G
 git add -A; git commit -qm "shop: initial"
 keel init --no-hooks >/dev/null
+git remote add origin git@github.com:acme/shop.git
+cat > .keel/config.json <<'J'
+{
+  "host": { "token": "op://Engineering/GitHub/keel-token" },
+  "ship": {
+    "driver": { "type": "istio", "with": { "namespace": "prod", "virtualservice": "shop" } },
+    "checks": [
+      { "type": "prometheus", "with": {
+          "url": "https://prometheus.internal",
+          "query": "sum(rate(http_requests_total{version=\"canary\",code=~\"5..\"}[5m]))",
+          "max": "0.01",
+          "bearer": "vault://secret/data/prometheus#token" } }
+    ]
+  }
+}
+J
 git add -A; git commit -qm "keel init"
 
 # Alice's Claude Code agent is rate-limiting login

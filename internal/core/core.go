@@ -2,22 +2,28 @@
 package core
 
 import (
+	"os"
 	"strings"
 
 	"github.com/venkymullapudi/keel/internal/advise"
+	"github.com/venkymullapudi/keel/internal/ci"
 	"github.com/venkymullapudi/keel/internal/config"
 	"github.com/venkymullapudi/keel/internal/gitx"
+	"github.com/venkymullapudi/keel/internal/hosts"
 	"github.com/venkymullapudi/keel/internal/impact"
 	"github.com/venkymullapudi/keel/internal/intent"
 	"github.com/venkymullapudi/keel/internal/radar"
+	"github.com/venkymullapudi/keel/internal/secrets"
 	"github.com/venkymullapudi/keel/internal/ship"
 )
 
 // Workspace is an opened repo plus its Keel config.
 type Workspace struct {
-	Repo   *gitx.Repo
-	Store  *intent.Store
-	Config *config.Config
+	Repo    *gitx.Repo
+	Store   *intent.Store
+	Config  *config.Config
+	Secrets *secrets.Resolver
+	Getenv  func(string) string
 }
 
 // Open opens the workspace containing dir.
@@ -30,7 +36,7 @@ func Open(dir string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Workspace{Repo: r, Store: &intent.Store{Repo: r}, Config: c}, nil
+	return &Workspace{Repo: r, Store: &intent.Store{Repo: r}, Config: c, Secrets: secrets.New(r.Dir), Getenv: os.Getenv}, nil
 }
 
 // Base resolves the integration branch.
@@ -40,6 +46,17 @@ func (w *Workspace) Base(flag string) string {
 		return flag
 	case w.Config.Base != "":
 		return w.Config.Base
+	}
+	if b := ci.BaseBranch(w.Getenv); b != "" {
+		// prefer the remote-tracking ref: CI checkouts rarely have local branches
+		remote := w.Config.Host.Remote
+		if remote == "" {
+			remote = "origin"
+		}
+		if w.Repo.Exists(remote + "/" + b) {
+			return remote + "/" + b
+		}
+		return b
 	}
 	return w.Repo.DefaultBase()
 }
@@ -81,6 +98,7 @@ type Snapshot struct {
 	TestCmd string            `json:"test_cmd"`
 	Plan    ship.Plan         `json:"plan"`
 	Advice  []advise.Advice   `json:"advice,omitempty"`
+	Stack   Stack             `json:"stack"`
 	Log     []intent.Commit   `json:"log"`
 }
 
@@ -122,5 +140,71 @@ func (w *Workspace) Build(baseFlag string, withAdvice bool) (*Snapshot, error) {
 		}
 	}
 	s.Log, _ = w.Store.Log("HEAD", 15)
+	s.Stack = w.Stack()
 	return s, nil
+}
+
+// Stack summarises the integrations in use (no network calls).
+type Stack struct {
+	Host    string   `json:"host,omitempty"`    // e.g. "github"
+	CI      []string `json:"ci,omitempty"`      // e.g. ["GitHub Actions"]
+	Driver  string   `json:"driver,omitempty"`  // e.g. "istio"
+	Checks  []string `json:"checks,omitempty"`  // e.g. ["prometheus"]
+	Secrets []string `json:"secrets,omitempty"` // backend names referenced by config
+}
+
+// Stack inspects config, remote and CI files.
+func (w *Workspace) Stack() Stack {
+	var st Stack
+	remote := w.Config.Host.Remote
+	if remote == "" {
+		remote = "origin"
+	}
+	st.Host = w.Config.Host.Provider
+	if st.Host == "" {
+		if u, err := w.Repo.Run("remote", "get-url", remote); err == nil {
+			if r, err := hosts.ParseRemote(u); err == nil {
+				st.Host = r.Provider
+			}
+		}
+	}
+	for _, p := range ci.Detect(w.Repo.Dir) {
+		st.CI = append(st.CI, p.Name)
+	}
+	sc := w.Config.Ship
+	switch {
+	case sc.Driver != nil:
+		st.Driver = sc.Driver.Type
+	case sc.Deploy != "":
+		st.Driver = "exec"
+	}
+	for _, c := range sc.Checks {
+		st.Checks = append(st.Checks, c.Type)
+	}
+	seen := map[string]bool{}
+	add := func(v string) {
+		if r, err := w.Secrets.Parse(v); err == nil && !seen[r.Scheme] {
+			seen[r.Scheme] = true
+			for _, b := range w.Secrets.Backends() {
+				if b.Scheme == r.Scheme {
+					st.Secrets = append(st.Secrets, b.Name)
+				}
+			}
+		}
+	}
+	add(w.Config.Host.Token)
+	for _, v := range sc.Env {
+		add(v)
+	}
+	if sc.Driver != nil {
+		for _, v := range sc.Driver.With {
+			add(v)
+		}
+	}
+	for _, c := range sc.Checks {
+		for _, v := range c.With {
+			add(v)
+		}
+	}
+	return st
 }

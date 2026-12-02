@@ -70,3 +70,23 @@ func TestHotspotsAndCoupling(t *testing.T) {
 		t.Fatalf("hotspot should not be double-reported: %s", got)
 	}
 }
+
+func TestAffectedTestsAdviceForEveryCI(t *testing.T) {
+	tr := testutil.New(t)
+	tr.Write(".gitlab-ci.yml", "test:\n  script: [pytest]\n")
+	tr.Write(".circleci/config.yml", "jobs:\n  t:\n    steps: [{run: npm test}]\n")
+	tr.Write("Jenkinsfile", "sh 'mvn -B test'\n")
+	tr.Write("bitbucket-pipelines.yml", "script: [keel test --ci]\n") // already uses keel
+	tr.Commit("init")
+	r, _ := gitx.Open(tr.Dir)
+	as, _ := advise.Run(r, advise.Options{})
+	var paths []string
+	for _, a := range as {
+		if a.Title == "Run only affected tests in CI" {
+			paths = append(paths, a.Path)
+		}
+	}
+	if strings.Join(paths, ",") != ".circleci/config.yml,.gitlab-ci.yml,Jenkinsfile" {
+		t.Fatalf("got %v", paths)
+	}
+}

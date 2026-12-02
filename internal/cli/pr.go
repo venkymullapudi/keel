@@ -18,6 +18,9 @@ type commitLike = intent.Commit
 func (a *App) cmdPR(args []string) error {
 	fs := a.flags("pr")
 	base := fs.String("base", "", "integration branch (default: auto)")
+	open := fs.Bool("open", false, "open the PR/MR on GitHub, GitLab, Bitbucket, Azure DevOps or Gitea")
+	draft := fs.Bool("draft", false, "open as draft (with --open)")
+	title := fs.String("title", "", "PR title (default: intent title)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -34,7 +37,24 @@ func (a *App) cmdPR(args []string) error {
 		rng = mb + "..HEAD"
 	}
 	commits, _ := w.Store.Log(rng, 100)
-	writePR(a.Out, s, commits)
+	if !*open {
+		writePR(a.Out, s, commits)
+		return nil
+	}
+	var body strings.Builder
+	writePR(&body, s, commits)
+	t := *title
+	if t == "" && s.Active != nil {
+		t = s.Active.Title
+	}
+	if t == "" {
+		t = s.Branch
+	}
+	u, err := a.openPR(w, s.Branch, s.Base, t, body.String(), *draft)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Out, "%s opened %s\n", term.Green(term.OK), term.Cyan(u))
 	return nil
 }
 

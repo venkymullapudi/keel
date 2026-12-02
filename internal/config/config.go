@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/venkymullapudi/keel/internal/deploy"
 )
 
 // Path is the repo-relative config file.
@@ -23,11 +25,23 @@ type Config struct {
 		All string `json:"all,omitempty"`
 	} `json:"test"`
 
+	// Host is where pull/merge requests are opened. Detected from the
+	// remote URL; set provider/api for self-hosted instances.
+	Host struct {
+		Provider string `json:"provider,omitempty"` // github | gitlab | bitbucket | azure | gitea
+		API      string `json:"api,omitempty"`      // API base URL override
+		Token    string `json:"token,omitempty"`    // literal or secret ref (op://, vault://, env://, …)
+		Remote   string `json:"remote,omitempty"`   // git remote name, default origin
+	} `json:"host"`
+
 	Ship struct {
-		Deploy   string   `json:"deploy,omitempty"`   // run per stage, env KEEL_PERCENT
-		Health   string   `json:"health,omitempty"`   // non-zero exit = unhealthy
-		Rollback string   `json:"rollback,omitempty"` // run when health fails
-		Critical []string `json:"critical,omitempty"` // extra high-risk path patterns
+		Deploy   string            `json:"deploy,omitempty"`   // run per stage, env KEEL_PERCENT
+		Health   string            `json:"health,omitempty"`   // non-zero exit = unhealthy
+		Rollback string            `json:"rollback,omitempty"` // run when health fails
+		Driver   *deploy.Spec      `json:"driver,omitempty"`   // istio, argo-rollouts, cloudrun, lambda, launchdarkly, unleash, exec
+		Checks   []deploy.Spec     `json:"checks,omitempty"`   // http, prometheus, exec
+		Env      map[string]string `json:"env,omitempty"`      // extra env for hooks; values may be secret refs
+		Critical []string          `json:"critical,omitempty"` // extra high-risk path patterns
 	} `json:"ship"`
 }
 

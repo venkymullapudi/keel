@@ -1,0 +1,11 @@
+{
+  "id": "k-658b18",
+  "title": "Integrations: hosts, CI, CD, secrets",
+  "prompt": "Integrate all VCS hosts, CI systems and CD systems into keel, along with Vault/1Password or other setups for secret retrieval",
+  "author": "Claude \u003cnoreply@anthropic.com\u003e",
+  "agent": "claude-code",
+  "branch": "main",
+  "status": "active",
+  "created_at": "2026-12-02T14:21:51Z",
+  "updated_at": "2026-12-02T14:21:51Z"
+}

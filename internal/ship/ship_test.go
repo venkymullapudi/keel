@@ -1,6 +1,7 @@
 package ship_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,14 +67,14 @@ func TestPlans(t *testing.T) {
 func TestExecuteRollsBackOnUnhealthy(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
-	h := ship.Hooks{
+	h := ship.Hooks{Dir: dir,
 		Deploy:   "echo deploy $KEEL_PERCENT >> " + log,
 		Health:   "test $KEEL_PERCENT -lt 50",
 		Rollback: "echo rollback >> " + log,
 	}
 	p := ship.PlanFor(ship.Risk{Tier: "medium"}, 0.0001)
 	var kinds []string
-	err := ship.Execute(p, h, dir, nil, time.Millisecond, func(e ship.Event) { kinds = append(kinds, e.Kind) })
+	err := ship.Execute(context.Background(), p, h.Target(), nil, time.Millisecond, func(e ship.Event) { kinds = append(kinds, e.Kind) })
 	if err == nil || !strings.Contains(err.Error(), "50%") {
 		t.Fatalf("want failure at 50%%, got %v", err)
 	}
@@ -88,11 +89,11 @@ func TestExecuteRollsBackOnUnhealthy(t *testing.T) {
 
 func TestExecuteGates(t *testing.T) {
 	p := ship.PlanFor(ship.Risk{Tier: "high"}, 0)
-	err := ship.Execute(p, ship.Hooks{Deploy: "true"}, t.TempDir(), func(ship.Stage) bool { return false }, time.Millisecond, func(ship.Event) {})
+	err := ship.Execute(context.Background(), p, ship.Hooks{Deploy: "true"}.Target(), func(ship.Stage) bool { return false }, time.Millisecond, func(ship.Event) {})
 	if err == nil || !strings.Contains(err.Error(), "gate") {
 		t.Fatalf("want gate stop, got %v", err)
 	}
-	ok := ship.Execute(p, ship.Hooks{Deploy: "true"}, t.TempDir(), func(ship.Stage) bool { return true }, time.Millisecond, func(ship.Event) {})
+	ok := ship.Execute(context.Background(), p, ship.Hooks{Deploy: "true"}.Target(), func(ship.Stage) bool { return true }, time.Millisecond, func(ship.Event) {})
 	if ok != nil {
 		t.Fatal(ok)
 	}

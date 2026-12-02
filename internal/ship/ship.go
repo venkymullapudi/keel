@@ -4,6 +4,7 @@
 package ship
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -172,10 +173,53 @@ func PlanFor(r Risk, bakeScale float64) Plan {
 	return Plan{Risk: r, Stages: st}
 }
 
-// Hooks are the shell commands a rollout drives.
+// Target is what a rollout drives: a deploy system that can move traffic to a
+// percentage, report health, and roll back. See package deploy for drivers.
+type Target interface {
+	Deploy(ctx context.Context, percent, stage int) error
+	Health(ctx context.Context, percent, stage int) error
+	Rollback(ctx context.Context) error
+}
+
+// Hooks is a Target made of shell commands (KEEL_PERCENT and KEEL_STAGE are
+// set for each). Empty commands are no-ops.
 type Hooks struct {
 	Deploy, Health, Rollback string
+	Dir                      string
+	Env                      []string // extra KEY=VALUE pairs (e.g. resolved secrets)
 }
+
+// HooksTarget adapts Hooks to Target.
+func (h Hooks) Target() Target { return hooksTarget{h} }
+
+type hooksTarget struct{ h Hooks }
+
+func (t hooksTarget) run(ctx context.Context, c string, pct, stage int) error {
+	if c == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", c)
+	cmd.Dir = t.h.Dir
+	cmd.Env = append(append(os.Environ(), t.h.Env...), fmt.Sprintf("KEEL_PERCENT=%d", pct), fmt.Sprintf("KEEL_STAGE=%d", stage))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return fmt.Errorf("`%s` failed: %w", c, err)
+	}
+	return nil
+}
+
+func (t hooksTarget) Deploy(ctx context.Context, pct, stage int) error {
+	return t.run(ctx, t.h.Deploy, pct, stage)
+}
+
+func (t hooksTarget) Health(ctx context.Context, pct, stage int) error {
+	return t.run(ctx, t.h.Health, pct, stage)
+}
+
+func (t hooksTarget) Rollback(ctx context.Context) error { return t.run(ctx, t.h.Rollback, 0, 0) }
 
 // Event reports rollout progress.
 type Event struct {
@@ -185,28 +229,12 @@ type Event struct {
 	Msg     string
 }
 
-// Execute runs the plan. approve is consulted at gates; poll is how often
-// health is checked during a bake.
-func Execute(p Plan, h Hooks, dir string, approve func(Stage) bool, poll time.Duration, emit func(Event)) error {
-	run := func(c string, pct, i int) error {
-		if c == "" {
-			return nil
-		}
-		cmd := exec.Command("sh", "-c", c)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), fmt.Sprintf("KEEL_PERCENT=%d", pct), fmt.Sprintf("KEEL_STAGE=%d", i+1))
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			if msg := strings.TrimSpace(string(out)); msg != "" {
-				return fmt.Errorf("%w: %s", err, msg)
-			}
-			return fmt.Errorf("`%s` failed: %w", c, err)
-		}
-		return nil
-	}
+// Execute runs the plan against t. approve is consulted at gates; poll is how
+// often health is checked during a bake.
+func Execute(ctx context.Context, p Plan, t Target, approve func(Stage) bool, poll time.Duration, emit func(Event)) error {
 	rollback := func(i int, pct int, why error) error {
 		emit(Event{i, pct, "unhealthy", why.Error()})
-		if err := run(h.Rollback, 0, i); err != nil {
+		if err := t.Rollback(ctx); err != nil {
 			emit(Event{i, 0, "rollback", "rollback failed: " + err.Error()})
 			return fmt.Errorf("rollback failed after %v: %w", why, err)
 		}
@@ -224,12 +252,12 @@ func Execute(p Plan, h Hooks, dir string, approve func(Stage) bool, poll time.Du
 			}
 		}
 		emit(Event{i, s.Percent, "deploy", fmt.Sprintf("deploying to %d%%", s.Percent)})
-		if err := run(h.Deploy, s.Percent, i); err != nil {
+		if err := t.Deploy(ctx, s.Percent, i+1); err != nil {
 			return rollback(i, s.Percent, err)
 		}
 		deadline := time.Now().Add(s.Bake)
 		for {
-			if err := run(h.Health, s.Percent, i); err != nil {
+			if err := t.Health(ctx, s.Percent, i+1); err != nil {
 				return rollback(i, s.Percent, err)
 			}
 			left := time.Until(deadline)
@@ -237,7 +265,11 @@ func Execute(p Plan, h Hooks, dir string, approve func(Stage) bool, poll time.Du
 				break
 			}
 			emit(Event{i, s.Percent, "bake", fmt.Sprintf("baking, %s left", left.Round(time.Second))})
-			time.Sleep(min(poll, left))
+			select {
+			case <-ctx.Done():
+				return rollback(i, s.Percent, ctx.Err())
+			case <-time.After(min(poll, left)):
+			}
 		}
 		emit(Event{i, s.Percent, "healthy", fmt.Sprintf("%d%% healthy", s.Percent)})
 	}

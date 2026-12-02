@@ -239,18 +239,51 @@ func fat(img string) bool {
 	return img == "node" || img == "python" || img == "ruby" || img == "golang"
 }
 
+// ciSystem names the CI system a config file belongs to ("" if none).
+func ciSystem(f string) string {
+	base := path.Base(f)
+	switch {
+	case strings.HasPrefix(f, ".github/workflows/") && (strings.HasSuffix(f, ".yml") || strings.HasSuffix(f, ".yaml")):
+		return "github"
+	case f == ".gitlab-ci.yml":
+		return "gitlab"
+	case f == ".circleci/config.yml":
+		return "circleci"
+	case base == "Jenkinsfile" || strings.HasPrefix(base, "Jenkinsfile."):
+		return "jenkins"
+	case strings.HasPrefix(f, ".buildkite/") && (strings.HasSuffix(f, ".yml") || strings.HasSuffix(f, ".yaml")):
+		return "buildkite"
+	case strings.HasPrefix(base, "azure-pipelines") || strings.HasPrefix(f, ".azure-pipelines/"):
+		return "azure"
+	case f == "bitbucket-pipelines.yml":
+		return "bitbucket"
+	case f == ".drone.yml" || f == ".woodpecker.yml" || strings.HasPrefix(f, ".woodpecker/"):
+		return "drone"
+	}
+	return ""
+}
+
+var runsTests = regexp.MustCompile(`(?m)(go test|npm (run )?test|yarn test|pnpm test|npx (jest|vitest)|pytest|rspec|cargo test|mvn (-\S+ )*test|gradle(w)? test|dotnet test)`)
+
 func ciAdvice(repo *gitx.Repo, files []string) []Advice {
 	var out []Advice
 	for _, f := range files {
-		if !strings.HasPrefix(f, ".github/workflows/") || !(strings.HasSuffix(f, ".yml") || strings.HasSuffix(f, ".yaml")) {
+		sys := ciSystem(f)
+		if sys == "" {
 			continue
 		}
 		b, _ := os.ReadFile(filepath.Join(repo.Dir, filepath.FromSlash(f)))
 		s := string(b)
-		runsTests := regexp.MustCompile(`(?m)(go test|npm (run )?test|npx (jest|vitest)|pytest|rspec|cargo test)`).MatchString(s)
-		if runsTests && !strings.Contains(s, "keel test") && !strings.Contains(s, "paths:") {
+		if runsTests.MatchString(s) && !strings.Contains(s, "keel test") && !(sys == "github" && strings.Contains(s, "paths:")) {
+			how := "`keel test --ci`"
+			if sys == "github" {
+				how = "`uses: venkymullapudi/keel@main` (or `keel test --ci`)"
+			}
 			out = append(out, Advice{CI, "Run only affected tests in CI",
-				"This workflow runs the full suite on every push. `uses: venkymullapudi/keel@main` (or `keel test --ci`) runs only the tests a change can affect, usually a fraction of the suite.", f, 50})
+				"This pipeline runs the full suite on every change. " + how + " runs only the tests a change can affect, usually a fraction of the suite. `keel ci show " + sys + "` prints a ready-made config.", f, 50})
+		}
+		if sys != "github" {
+			continue
 		}
 		usesSetup := regexp.MustCompile(`actions/setup-(node|python|go|java)`).MatchString(s)
 		if usesSetup && !strings.Contains(s, "cache") {
